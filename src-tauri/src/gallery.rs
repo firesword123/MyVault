@@ -1,10 +1,14 @@
+use crate::core::{
+    ensure_gallery_layout, gallery_cache_dir, gallery_dir, gallery_folder_dir,
+    logical_gallery_folder, INBOX_FOLDER,
+};
 use image::{metadata::Orientation, ImageDecoder, ImageReader};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{hash_map::DefaultHasher, HashSet},
     fs,
     hash::{Hash, Hasher},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
     time::UNIX_EPOCH,
 };
@@ -38,7 +42,8 @@ struct GalleryRecord {
 
 #[derive(Default)]
 pub(crate) struct GalleryState {
-    catalog: Mutex<Option<Arc<Vec<GalleryRecord>>>>,
+    /// Cached scan scoped to `""` (all folders) or a single logical folder name.
+    catalog: Mutex<Option<(String, Arc<Vec<GalleryRecord>>)>>,
     visible_thumbnail_ids: Mutex<HashSet<String>>,
 }
 
@@ -46,6 +51,7 @@ pub(crate) struct GalleryState {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ListGalleryInput {
     page: usize,
+    folder: Option<String>,
     viewport_width: Option<f64>,
     viewport_height: Option<f64>,
     target_width: Option<f64>,
@@ -57,6 +63,33 @@ pub(crate) struct ListGalleryInput {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ImportGalleryInput {
     paths: Vec<String>,
+    target_folder: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CreateGalleryFolderInput {
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RenameGalleryFolderInput {
+    from_name: String,
+    to_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DeleteGalleryFolderInput {
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MoveGalleryImageInput {
+    relative_path: String,
+    target_folder: String,
 }
 
 #[derive(Serialize)]
@@ -74,6 +107,9 @@ pub(crate) struct GalleryItem {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GalleryPage {
     gallery_path: String,
+    folder_path: String,
+    current_folder: String,
+    folders: Vec<String>,
     items: Vec<GalleryItem>,
     total_items: usize,
     page: usize,
@@ -87,6 +123,7 @@ pub(crate) struct GalleryPage {
 pub(crate) struct ImportGalleryResult {
     imported: usize,
     skipped: usize,
+    imported_folder: Option<String>,
 }
 
 fn normalized_frontend_path(path: &Path) -> String {
@@ -94,6 +131,84 @@ fn normalized_frontend_path(path: &Path) -> String {
         .strip_prefix(r"\\?\")
         .unwrap_or(&path.to_string_lossy())
         .replace('\\', "/")
+}
+
+fn normalize_gallery_folder_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_matches('/').replace('\\', "/");
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.eq_ignore_ascii_case("_Inbox") {
+        return Err("invalid folder path".to_string());
+    }
+    let candidate = Path::new(&trimmed);
+    let valid = trimmed != "."
+        && trimmed != ".."
+        && !candidate.is_absolute()
+        && candidate
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)));
+    if valid {
+        Ok(trimmed)
+    } else {
+        Err("invalid folder path".to_string())
+    }
+}
+
+fn validate_relative_image_path(raw: &str) -> Result<String, String> {
+    let normalized = raw.trim().trim_matches('/').replace('\\', "/");
+    if normalized.is_empty() {
+        return Err("invalid image path".to_string());
+    }
+    let candidate = Path::new(&normalized);
+    let valid = normalized
+        .split('/')
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+        && !candidate.is_absolute()
+        && candidate
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)));
+    if valid {
+        Ok(normalized)
+    } else {
+        Err("invalid image path".to_string())
+    }
+}
+
+fn record_folder_name(relative_path: &str) -> String {
+    match relative_path.split_once('/') {
+        Some((first, _)) => logical_gallery_folder(first),
+        None => INBOX_FOLDER.to_string(),
+    }
+}
+
+fn collect_gallery_folders_at(root: &Path) -> Result<Vec<String>, String> {
+    let mut folders = Vec::new();
+    for entry in fs::read_dir(root).map_err(|error| format!("failed to read gallery dir: {error}"))?
+    {
+        let entry = entry.map_err(|error| format!("failed to read gallery entry: {error}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("failed to inspect gallery entry: {error}"))?;
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.is_empty() {
+            continue;
+        }
+        folders.push(logical_gallery_folder(&name));
+    }
+    if !folders.iter().any(|folder| folder == INBOX_FOLDER) {
+        folders.push(INBOX_FOLDER.to_string());
+    }
+    folders.sort_by(|left, right| {
+        let left_inbox = left == INBOX_FOLDER;
+        let right_inbox = right == INBOX_FOLDER;
+        right_inbox
+            .cmp(&left_inbox)
+            .then_with(|| left.to_lowercase().cmp(&right.to_lowercase()))
+            .then_with(|| left.cmp(right))
+    });
+    folders.dedup();
+    Ok(folders)
 }
 
 fn image_display_dimensions(path: &Path) -> Option<(u32, u32)> {
@@ -131,9 +246,16 @@ fn thumbnail_id(relative_path: &str, metadata: &fs::Metadata) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-fn scan_gallery(root: &Path) -> Result<Vec<GalleryRecord>, String> {
-    let mut records = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
+fn collect_images_under(
+    gallery_root: &Path,
+    start_dir: &Path,
+    recursive: bool,
+    records: &mut Vec<GalleryRecord>,
+) -> Result<(), String> {
+    if !start_dir.is_dir() {
+        return Ok(());
+    }
+    let mut pending = vec![start_dir.to_path_buf()];
     while let Some(directory) = pending.pop() {
         let entries =
             fs::read_dir(&directory).map_err(|error| format!("failed to scan gallery: {error}"))?;
@@ -147,7 +269,9 @@ fn scan_gallery(root: &Path) -> Result<Vec<GalleryRecord>, String> {
             }
             let path = entry.path();
             if file_type.is_dir() {
-                pending.push(path);
+                if recursive {
+                    pending.push(path);
+                }
                 continue;
             }
             if !file_type.is_file() {
@@ -157,7 +281,7 @@ fn scan_gallery(root: &Path) -> Result<Vec<GalleryRecord>, String> {
                 continue;
             };
             let relative = path
-                .strip_prefix(root)
+                .strip_prefix(gallery_root)
                 .map_err(|_| "gallery item escaped the gallery root".to_string())?;
             let relative_path = normalized_frontend_path(relative);
             let metadata = entry
@@ -172,6 +296,20 @@ fn scan_gallery(root: &Path) -> Result<Vec<GalleryRecord>, String> {
                 relative_path,
             });
         }
+    }
+    Ok(())
+}
+
+fn scan_gallery_scope(root: &Path, folder: &str) -> Result<Vec<GalleryRecord>, String> {
+    let mut records = Vec::new();
+    if folder.is_empty() {
+        collect_images_under(root, root, true, &mut records)?;
+    } else if folder == INBOX_FOLDER {
+        collect_images_under(root, &root.join("_Inbox"), true, &mut records)?;
+        // Compatibility fallback: any loose image placed directly in Gallery/ surfaces in Inbox.
+        collect_images_under(root, root, false, &mut records)?;
+    } else {
+        collect_images_under(root, &root.join(folder), true, &mut records)?;
     }
     records.sort_by(|left, right| {
         left.relative_path
@@ -215,19 +353,34 @@ fn retire_legacy_thumbnail_cache(cache: &Path) -> Result<(), String> {
 }
 
 /// Returns a shared handle; page requests must not copy the whole catalog.
-fn load_catalog(app: &AppHandle, state: &GalleryState) -> Result<Arc<Vec<GalleryRecord>>, String> {
+fn load_catalog(
+    app: &AppHandle,
+    state: &GalleryState,
+    folder: &str,
+) -> Result<Arc<Vec<GalleryRecord>>, String> {
     let mut slot = state
         .catalog
         .lock()
         .map_err(|_| "gallery catalog is poisoned".to_string())?;
-    if let Some(records) = slot.as_ref() {
-        return Ok(Arc::clone(records));
+    if let Some((cached_scope, records)) = slot.as_ref() {
+        if cached_scope == folder {
+            return Ok(Arc::clone(records));
+        }
+        // If all folders are already cached, slicing a single folder avoids a disk rescan.
+        if cached_scope.is_empty() && !folder.is_empty() {
+            let filtered = records
+                .iter()
+                .filter(|record| record_folder_name(&record.relative_path) == folder)
+                .cloned()
+                .collect::<Vec<_>>();
+            return Ok(Arc::new(filtered));
+        }
     }
-    let root = crate::core::gallery_dir(app)?;
-    let records = scan_gallery(&root)?;
-    retire_legacy_thumbnail_cache(&crate::core::gallery_cache_dir(app)?)?;
+    let root = gallery_dir(app)?;
+    let records = scan_gallery_scope(&root, folder)?;
+    retire_legacy_thumbnail_cache(&gallery_cache_dir(app)?)?;
     let records = Arc::new(records);
-    *slot = Some(Arc::clone(&records));
+    *slot = Some((folder.to_string(), Arc::clone(&records)));
     Ok(records)
 }
 
@@ -329,7 +482,7 @@ pub(crate) fn visible_thumbnail_path(
         .catalog
         .lock()
         .map_err(|_| "gallery catalog is poisoned")?;
-    Ok(catalog.as_ref().and_then(|records| {
+    Ok(catalog.as_ref().and_then(|(_, records)| {
         records
             .iter()
             .find(|record| record.thumbnail_id == thumbnail_id)
@@ -346,11 +499,24 @@ pub(crate) fn list_gallery(
     let _command = COMMAND_LOCK
         .lock()
         .map_err(|_| "gallery command lock is poisoned")?;
-    crate::core::ensure_gallery_layout(&app)?;
+    ensure_gallery_layout(&app)?;
     if input.refresh.unwrap_or(false) {
         invalidate_catalog(&state)?;
     }
-    let records = load_catalog(&app, &state)?;
+
+    let root = gallery_dir(&app)?;
+    let folders = collect_gallery_folders_at(&root)?;
+    let requested = input
+        .folder
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let current_folder = match requested {
+        Some(name) if folders.iter().any(|folder| folder == name) => name.to_string(),
+        _ => String::new(),
+    };
+
+    let records = load_catalog(&app, &state, &current_folder)?;
     let (column_count, column_width, pages) = masonry_layout(&records, &input);
     let total_pages = pages.len();
     let mut page = input.page.max(1).min(total_pages);
@@ -387,8 +553,16 @@ pub(crate) fn list_gallery(
             height: record.height,
         });
     }
+    let active_dir = if current_folder.is_empty() {
+        root.clone()
+    } else {
+        gallery_folder_dir(&app, &current_folder)?
+    };
     Ok(GalleryPage {
-        gallery_path: normalized_frontend_path(&crate::core::gallery_dir(&app)?),
+        gallery_path: normalized_frontend_path(&root),
+        folder_path: normalized_frontend_path(&active_dir),
+        current_folder,
+        folders,
         items,
         total_items: records.len(),
         page,
@@ -483,6 +657,26 @@ fn collect_directory_images(root: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(images)
 }
 
+fn directory_contains_files(root: &Path) -> Result<bool, String> {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory)
+            .map_err(|error| format!("failed to scan folder: {error}"))?
+        {
+            let entry = entry.map_err(|error| format!("failed to read folder entry: {error}"))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|error| format!("failed to inspect folder entry: {error}"))?;
+            if file_type.is_dir() {
+                pending.push(entry.path());
+            } else {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 #[tauri::command(async)]
 pub(crate) fn import_gallery(
     app: AppHandle,
@@ -492,13 +686,29 @@ pub(crate) fn import_gallery(
     let _command = COMMAND_LOCK
         .lock()
         .map_err(|_| "gallery command lock is poisoned")?;
-    crate::core::ensure_gallery_layout(&app)?;
+    ensure_gallery_layout(&app)?;
     invalidate_catalog(&state)?;
-    let gallery = crate::core::gallery_dir(&app)?
+    let gallery = gallery_dir(&app)?
         .canonicalize()
         .map_err(|error| format!("failed to resolve gallery directory: {error}"))?;
+
+    let target_folder = match input
+        .target_folder
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(name) => normalize_gallery_folder_name(name)?,
+        None => INBOX_FOLDER.to_string(),
+    };
+    let file_target_dir = gallery_folder_dir(&app, &target_folder)?;
+    if !file_target_dir.is_dir() {
+        return Err("target folder not found".to_string());
+    }
+
     let mut imported = 0usize;
     let mut skipped = 0usize;
+    let mut imported_folder = None;
     for raw in input.paths {
         let source = PathBuf::from(raw);
         let Ok(source) = source.canonicalize() else {
@@ -524,7 +734,7 @@ pub(crate) fn import_gallery(
                 .file_name()
                 .and_then(|value| value.to_str())
                 .unwrap_or("image");
-            let destination = unique_file_destination(&gallery, name);
+            let destination = unique_file_destination(&file_target_dir, name);
             copy_image(&source, &destination)?;
             imported += 1;
             continue;
@@ -538,12 +748,12 @@ pub(crate) fn import_gallery(
             skipped += 1;
             continue;
         }
-        let name = source
+        let raw_name = source
             .file_name()
             .and_then(|value| value.to_str())
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && *value != "_Inbox")
             .unwrap_or("Imported");
-        let destination_root = unique_directory_destination(&gallery, name);
+        let destination_root = unique_directory_destination(&gallery, raw_name);
         for image in images {
             let relative = image
                 .strip_prefix(&source)
@@ -551,8 +761,124 @@ pub(crate) fn import_gallery(
             copy_image(&image, &destination_root.join(relative))?;
             imported += 1;
         }
+        if let Some(folder_name) = destination_root.file_name().and_then(|value| value.to_str()) {
+            imported_folder = Some(logical_gallery_folder(folder_name));
+        }
     }
-    Ok(ImportGalleryResult { imported, skipped })
+    Ok(ImportGalleryResult {
+        imported,
+        skipped,
+        imported_folder,
+    })
+}
+
+#[tauri::command(async)]
+pub(crate) fn create_gallery_folder(
+    app: AppHandle,
+    input: CreateGalleryFolderInput,
+) -> Result<Vec<String>, String> {
+    let _command = COMMAND_LOCK
+        .lock()
+        .map_err(|_| "gallery command lock is poisoned")?;
+    ensure_gallery_layout(&app)?;
+    let name = normalize_gallery_folder_name(&input.name)?;
+    if name.eq_ignore_ascii_case(INBOX_FOLDER) {
+        return Err("target folder already exists".to_string());
+    }
+    let path = gallery_folder_dir(&app, &name)?;
+    if path.exists() {
+        return Err("target folder already exists".to_string());
+    }
+    fs::create_dir_all(&path).map_err(|error| format!("failed to create folder: {error}"))?;
+    collect_gallery_folders_at(&gallery_dir(&app)?)
+}
+
+#[tauri::command(async)]
+pub(crate) fn rename_gallery_folder(
+    app: AppHandle,
+    state: State<'_, GalleryState>,
+    input: RenameGalleryFolderInput,
+) -> Result<Vec<String>, String> {
+    let _command = COMMAND_LOCK
+        .lock()
+        .map_err(|_| "gallery command lock is poisoned")?;
+    ensure_gallery_layout(&app)?;
+    let from_name = normalize_gallery_folder_name(&input.from_name)?;
+    let to_name = normalize_gallery_folder_name(&input.to_name)?;
+    if from_name.eq_ignore_ascii_case(INBOX_FOLDER) || to_name.eq_ignore_ascii_case(INBOX_FOLDER) {
+        return Err("system folders cannot be renamed".to_string());
+    }
+    let source = gallery_folder_dir(&app, &from_name)?;
+    let target = gallery_folder_dir(&app, &to_name)?;
+    if !source.is_dir() {
+        return Err("folder not found".to_string());
+    }
+    if target.exists() {
+        return Err("target folder already exists".to_string());
+    }
+    fs::rename(&source, &target).map_err(|error| format!("failed to rename folder: {error}"))?;
+    invalidate_catalog(&state)?;
+    collect_gallery_folders_at(&gallery_dir(&app)?)
+}
+
+#[tauri::command(async)]
+pub(crate) fn delete_gallery_folder(
+    app: AppHandle,
+    state: State<'_, GalleryState>,
+    input: DeleteGalleryFolderInput,
+) -> Result<Vec<String>, String> {
+    let _command = COMMAND_LOCK
+        .lock()
+        .map_err(|_| "gallery command lock is poisoned")?;
+    ensure_gallery_layout(&app)?;
+    let name = normalize_gallery_folder_name(&input.name)?;
+    if name.eq_ignore_ascii_case(INBOX_FOLDER) {
+        return Err("system folders cannot be deleted".to_string());
+    }
+    let target = gallery_folder_dir(&app, &name)?;
+    if !target.is_dir() {
+        return Err("folder not found".to_string());
+    }
+    if directory_contains_files(&target)? {
+        return Err("only empty folders can be deleted".to_string());
+    }
+    fs::remove_dir_all(&target).map_err(|error| format!("failed to delete folder: {error}"))?;
+    invalidate_catalog(&state)?;
+    collect_gallery_folders_at(&gallery_dir(&app)?)
+}
+
+#[tauri::command(async)]
+pub(crate) fn move_gallery_image(
+    app: AppHandle,
+    state: State<'_, GalleryState>,
+    input: MoveGalleryImageInput,
+) -> Result<(), String> {
+    let _command = COMMAND_LOCK
+        .lock()
+        .map_err(|_| "gallery command lock is poisoned")?;
+    ensure_gallery_layout(&app)?;
+    let relative = validate_relative_image_path(&input.relative_path)?;
+    let target_folder = normalize_gallery_folder_name(&input.target_folder)?;
+    let root = gallery_dir(&app)?;
+    let source = root.join(&relative);
+    if !source.is_file() {
+        return Err("image not found".to_string());
+    }
+    let target_dir = gallery_folder_dir(&app, &target_folder)?;
+    if !target_dir.is_dir() {
+        return Err("target folder not found".to_string());
+    }
+    if record_folder_name(&relative) == target_folder {
+        return Ok(());
+    }
+    let file_name = source
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| "invalid image path".to_string())?;
+    let destination = unique_file_destination(&target_dir, file_name);
+    fs::rename(&source, &destination).map_err(|error| format!("failed to move image: {error}"))?;
+    invalidate_catalog(&state)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -575,6 +901,7 @@ mod tests {
         let records = (0..30).map(layout_record).collect::<Vec<_>>();
         let input = |target_width| ListGalleryInput {
             page: 1,
+            folder: None,
             viewport_width: Some(900.0),
             viewport_height: Some(500.0),
             target_width: Some(target_width),
@@ -625,7 +952,7 @@ mod tests {
             .unwrap();
         fs::write(gallery.join("notes.txt"), "not an image").unwrap();
 
-        let records = scan_gallery(&gallery).unwrap();
+        let records = scan_gallery_scope(&gallery, "").unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!((records[0].width, records[0].height), (32, 24));
         assert_eq!(records[0].thumbnail_id.len(), 16);
@@ -637,6 +964,41 @@ mod tests {
         assert_eq!(fs::read_dir(&gallery).unwrap().count(), 2);
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scoped_scan_isolates_folders_and_maps_inbox() {
+        let root = std::env::temp_dir().join(format!("myvault-gallery-{}", Uuid::new_v4()));
+        let gallery = root.join("Gallery");
+        let inbox = gallery.join("_Inbox");
+        let wallpaper = gallery.join("Wallpaper");
+        fs::create_dir_all(&inbox).unwrap();
+        fs::create_dir_all(&wallpaper).unwrap();
+
+        image::RgbImage::from_pixel(16, 16, image::Rgb([10, 20, 30]))
+            .save(inbox.join("a.png"))
+            .unwrap();
+        image::RgbImage::from_pixel(16, 16, image::Rgb([40, 50, 60]))
+            .save(wallpaper.join("b.png"))
+            .unwrap();
+
+        let folders = collect_gallery_folders_at(&gallery).unwrap();
+        assert_eq!(folders, vec!["inbox".to_string(), "Wallpaper".to_string()]);
+        assert_eq!(scan_gallery_scope(&gallery, "").unwrap().len(), 2);
+        assert_eq!(scan_gallery_scope(&gallery, "inbox").unwrap().len(), 1);
+        assert_eq!(scan_gallery_scope(&gallery, "Wallpaper").unwrap().len(), 1);
+        assert_eq!(record_folder_name("_Inbox/a.png"), "inbox");
+        assert_eq!(record_folder_name("Wallpaper/b.png"), "Wallpaper");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn folder_name_validation_rejects_nesting_and_reserved_physical_name() {
+        assert_eq!(normalize_gallery_folder_name("壁纸").unwrap(), "壁纸");
+        assert!(normalize_gallery_folder_name("_Inbox").is_err());
+        assert!(normalize_gallery_folder_name("a/b").is_err());
+        assert!(normalize_gallery_folder_name("..").is_err());
     }
 
     #[test]

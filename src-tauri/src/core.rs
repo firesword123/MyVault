@@ -155,12 +155,26 @@ pub(crate) fn asmr_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(data_root_dir(app)?.join("DL_ASMR"))
 }
 
-#[allow(dead_code)]
 pub(crate) fn gallery_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(data_root_dir(app)?.join("Gallery"))
 }
 
-#[allow(dead_code)]
+pub(crate) fn gallery_folder_dir(app: &AppHandle, logical: &str) -> Result<PathBuf, String> {
+    let physical = match logical {
+        INBOX_FOLDER => "_Inbox",
+        value => value,
+    };
+    Ok(gallery_dir(app)?.join(physical))
+}
+
+pub(crate) fn logical_gallery_folder(name: &str) -> String {
+    if name == "_Inbox" {
+        INBOX_FOLDER.to_string()
+    } else {
+        name.to_string()
+    }
+}
+
 pub(crate) fn gallery_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(data_root_dir(app)?
         .join("_MyVault")
@@ -246,12 +260,15 @@ pub(crate) fn ensure_asmr_layout(app: &AppHandle) -> Result<(), String> {
     fs::create_dir_all(&asmr).map_err(|error| format!("failed to create asmr dir: {error}"))
 }
 
-#[allow(dead_code)]
 pub(crate) fn ensure_gallery_layout(app: &AppHandle) -> Result<(), String> {
     let root = crate::storage::prepare_data_root(app)?;
     let gallery = gallery_dir(app)?;
+    let inbox = gallery.join("_Inbox");
     fs::create_dir_all(&root).map_err(|error| format!("failed to create vault dir: {error}"))?;
-    fs::create_dir_all(&gallery).map_err(|error| format!("failed to create gallery dir: {error}"))
+    fs::create_dir_all(&gallery)
+        .map_err(|error| format!("failed to create gallery dir: {error}"))?;
+    fs::create_dir_all(&inbox)
+        .map_err(|error| format!("failed to create gallery inbox dir: {error}"))
 }
 
 pub(crate) fn load_settings(app: &AppHandle) -> Result<AppSettings, String> {

@@ -596,14 +596,110 @@ button.note-column-status.is-failed {
 }
 
 .note-editor :is(h1, h2, h3, h4, h5, h6) {
-  margin: 0 0 0.7em;
+  margin: 1.15em 0 0.55em;
   line-height: 1.35;
+  font-weight: 700;
+}
+
+.note-editor :is(h1, h2, h3, h4, h5, h6):first-child {
+  margin-top: 0;
+}
+
+.note-editor h1 {
+  font-size: 1.45em;
+}
+
+.note-editor h2 {
+  font-size: 1.25em;
+}
+
+.note-editor h3 {
+  font-size: 1.1em;
 }
 
 .note-editor ul,
-.note-editor ol,
+.note-editor ol {
+  margin: 0 0 0.95em;
+  padding-left: 1.55em;
+}
+
+.note-editor li {
+  margin: 0.25em 0;
+}
+
 .note-editor blockquote {
-  margin: 0 0 1em;
+  margin: 0.75em 0 1em;
+  padding: 4px 0 4px 14px;
+  border-left: 3px solid var(--accent-strong);
+  color: var(--text-muted);
+}
+
+.note-editor blockquote p:last-child {
+  margin-bottom: 0;
+}
+
+.note-editor code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--bg-hover);
+  font-family: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 0.87em;
+}
+
+.note-editor pre {
+  margin: 0.85em 0 1.05em;
+  padding: 12px 14px;
+  overflow-x: auto;
+  border: 1px solid var(--border-panel);
+  border-radius: 10px;
+  background: var(--bg-hover);
+  line-height: 1.55;
+}
+
+.note-editor pre code {
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 13.5px;
+}
+
+.note-editor hr {
+  margin: 1.25em 0;
+  border: 0;
+  border-top: 1px solid var(--border-panel);
+}
+
+.note-editor s,
+.note-editor del {
+  opacity: 0.72;
+}
+
+.note-editor table {
+  width: 100%;
+  margin: 0.85em 0 1.15em;
+  border-collapse: collapse;
+  border: 1px solid var(--border-panel);
+  border-radius: 8px;
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.note-editor th,
+.note-editor td {
+  padding: 8px 11px;
+  border: 1px solid var(--border-panel);
+  text-align: left;
+  vertical-align: top;
+}
+
+.note-editor th {
+  background: var(--bg-hover);
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.note-editor tbody tr:nth-child(even) td {
+  background: color-mix(in srgb, var(--bg-hover) 40%, transparent);
 }
 
 .editor-bottom-bar {

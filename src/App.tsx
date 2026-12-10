@@ -1,9 +1,6 @@
-import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { relaunch } from "@tauri-apps/plugin-process";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
-import { check, type Update } from "@tauri-apps/plugin-updater";
 import {
   KeyboardEvent,
   startTransition,
@@ -13,24 +10,45 @@ import {
   useRef,
   useState,
 } from "react";
+import { ConfirmDialog, type ConfirmRequest } from "./components/ConfirmDialog";
 import { EditorWorkspace, NotesListPanel, orderFolders, topFolder, type SaveState } from "./components/NotesWorkspace";
 import { PlayerWorkspace } from "./components/PlayerWorkspace";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { ShellFrame } from "./components/ShellFrame";
 import { resolveMessages, type LocaleMessages } from "./i18n";
 import type { AppSettings, BootstrapPayload, NoteDetail, NoteSummary, ResourceUsage, WorkspacePayload } from "./types";
-import { appUiSpec } from "./ui-spec";
-import { formatClockTime, noteRichText, noteSignature, searchTextFromHtml } from "./utils";
+import { applyAppUiSpec, appUiSpec } from "./ui-spec";
+import { useAppUpdater } from "./useAppUpdater";
 import { useEmbeddedModules } from "./useEmbeddedModules";
+import { useSidebarResize } from "./useSidebarResize";
+import { errorMessageFrom, formatClockTime, noteRichText, noteSignature, searchTextFromHtml } from "./utils";
 import "./styles/global.css";
 import "./styles/notes.css";
 import "./styles/player.css";
 
+const FOLDER_RAIL_WIDTH = 62;
+
+const DEFAULT_SETTINGS: AppSettings = {
+  language: "zh-CN",
+  showNoteTime: false,
+  closeBehavior: "quit",
+  httpProxy: "",
+  httpsProxy: "",
+  allProxy: "",
+  noProxy: "",
+  notesState: {
+    selectedNoteId: "",
+    currentFolder: "",
+    folderOrder: [],
+  },
+  persistentModules: [],
+  closePlayerOnPause: false,
+  showMemoryInTitlebar: false,
+};
+
 function normalizeFolderInput(folderPath: string) {
   return folderPath.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
 }
-
-const FOLDER_RAIL_WIDTH = 62;
 
 function noteMatchesQuery(note: NoteSummary, query: string) {
   return !query || [note.title, note.searchText].some((value) => value.toLowerCase().includes(query));
@@ -44,38 +62,38 @@ function firstNoteInFolder(notes: NoteSummary[], folderPath: string, search = ""
 }
 
 function isBlankNoteBody(html: string) {
-  return !html.replace(/<[^>]*>/g, "").replace(/&nbsp;| /g, "").trim();
+  return !html.replace(/<[^>]*>/g, "").replace(/&nbsp;|\u00a0/g, "").trim();
 }
 
-type ConfirmRequest = {
-  title: string;
-  body: string;
-  danger: boolean;
-  resolve: (confirmed: boolean) => void;
-};
+function isFolderPathWithin(folderPath: string, rootFolder: string) {
+  return folderPath === rootFolder || folderPath.startsWith(`${rootFolder}/`);
+}
+
+function replaceFolderPrefix(folderPath: string, fromPath: string, toPath: string) {
+  return isFolderPathWithin(folderPath, fromPath)
+    ? `${toPath}${folderPath.slice(fromPath.length)}`
+    : folderPath;
+}
+
+function replaceRelativeFolderPrefix(relativePath: string, fromPath: string, toPath: string) {
+  const fromPrefix = `notes/${fromPath}/`;
+  const toPrefix = `notes/${toPath}/`;
+  return relativePath.startsWith(fromPrefix)
+    ? `${toPrefix}${relativePath.slice(fromPrefix.length)}`
+    : relativePath;
+}
+
+function isProtectedFolderPath(folderPath: string) {
+  return folderPath === "drafts" || folderPath === "trash";
+}
 
 function App() {
   const messagesRef = useRef<LocaleMessages>(resolveMessages(""));
   const embedded = useEmbeddedModules(messagesRef);
   const selectEmbeddedRef = useRef(embedded.select);
   selectEmbeddedRef.current = embedded.select;
-  const [settings, setSettings] = useState<AppSettings>({
-    language: "zh-CN",
-    showNoteTime: false,
-    closeBehavior: "quit",
-    httpProxy: "",
-    httpsProxy: "",
-    allProxy: "",
-    noProxy: "",
-    notesState: {
-      selectedNoteId: "",
-      currentFolder: "",
-      folderOrder: [],
-    },
-    persistentModules: [],
-    closePlayerOnPause: false,
-    showMemoryInTitlebar: false,
-  });
+
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [vaultPath, setVaultPath] = useState("");
   const [notes, setNotes] = useState<NoteSummary[]>([]);
   const [folders, setFolders] = useState<string[]>([]);
@@ -96,15 +114,8 @@ function App() {
   const [playerOpen, setPlayerOpen] = useState(false);
   const [playerHasQueue, setPlayerHasQueue] = useState(false);
   const [resourceUsage, setResourceUsage] = useState<ResourceUsage | null>(null);
-  const [sidebarWidth, setSidebarWidth] = useState(258 - FOLDER_RAIL_WIDTH);
-  const [sidebarResizeActive, setSidebarResizeActive] = useState(false);
-  const [appVersion, setAppVersion] = useState("Resolving...");
-  const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
-  const [updateStatus, setUpdateStatus] = useState("");
-  const [updateBusy, setUpdateBusy] = useState(false);
 
   const activeNoteRef = useRef<NoteDetail | null>(null);
-  const isResizingSidebar = useRef(false);
   const lastSavedSignature = useRef("");
   const autosaveTimer = useRef<number | null>(null);
   // A note created in this session that is discarded if left untouched.
@@ -115,6 +126,10 @@ function App() {
   const deferredSearch = useDeferredValue(searchText);
   const messages = resolveMessages(settings.language);
   messagesRef.current = messages;
+
+  const updater = useAppUpdater(messages);
+  const sidebar = useSidebarResize(258 - FOLDER_RAIL_WIDTH, FOLDER_RAIL_WIDTH);
+
   const unreadableNotesNotice = unreadableNotes.length
     ? messages.unreadableNotesNotice
         .replace("{count}", String(unreadableNotes.length))
@@ -122,24 +137,6 @@ function App() {
     : "";
   const orderedFolders = useMemo(() => orderFolders(folders, folderOrder), [folders, folderOrder]);
   const effectiveFolder = orderedFolders.includes(currentFolder) ? currentFolder : "inbox";
-
-  function isFolderPathWithin(folderPath: string, rootFolder: string) {
-    return folderPath === rootFolder || folderPath.startsWith(`${rootFolder}/`);
-  }
-
-  function replaceFolderPrefix(folderPath: string, fromPath: string, toPath: string) {
-    return isFolderPathWithin(folderPath, fromPath)
-      ? `${toPath}${folderPath.slice(fromPath.length)}`
-      : folderPath;
-  }
-
-  function replaceRelativeFolderPrefix(relativePath: string, fromPath: string, toPath: string) {
-    const fromPrefix = `notes/${fromPath}/`;
-    const toPrefix = `notes/${toPath}/`;
-    return relativePath.startsWith(fromPrefix)
-      ? `${toPrefix}${relativePath.slice(fromPrefix.length)}`
-      : relativePath;
-  }
 
   function mapNoteErrorMessage(message: string) {
     switch (message) {
@@ -163,8 +160,8 @@ function App() {
     }
   }
 
-  function isProtectedFolderPath(folderPath: string) {
-    return folderPath === "drafts" || folderPath === "trash";
+  function reportNoteError(error: unknown) {
+    setNoteErrorMessage(mapNoteErrorMessage(errorMessageFrom(error)));
   }
 
   async function flushPendingDraft(note: NoteDetail | null) {
@@ -214,6 +211,7 @@ function App() {
       matchedFolders: query ? Array.from(new Set(hits.map((note) => topFolder(note.folderPath)))) : [],
     };
   }, [deferredSearch, notes, effectiveFolder]);
+
   const activeNoteUnsaved = Boolean(activeNote && noteSignature(activeNote) !== lastSavedSignature.current);
   const saveState: SaveState = saveFailed
     ? "failed"
@@ -246,10 +244,7 @@ function App() {
     currentFolder?: string;
     folderOrder?: string[];
   }) {
-    void invoke<AppSettings>("update_notes_state", { input: patch }).then(setSettings, (error) => {
-      const message = error instanceof Error ? error.message : String(error);
-      setNoteErrorMessage(mapNoteErrorMessage(message));
-    });
+    void invoke<AppSettings>("update_notes_state", { input: patch }).then(setSettings, reportNoteError);
   }
 
   function changeCurrentFolder(folderPath: string) {
@@ -317,10 +312,6 @@ function App() {
   }, [activeNote]);
 
   useEffect(() => {
-    setUpdateStatus((current) => current || messages.updateIdleLabel);
-  }, [messages]);
-
-  useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen("player:replace-queue", () => {
@@ -353,8 +344,7 @@ function App() {
         lastSavedSignature.current = noteSignature(detail);
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setNoteErrorMessage(message);
+      setNoteErrorMessage(errorMessageFrom(error));
     }
   }
 
@@ -368,9 +358,6 @@ function App() {
 
   async function bootstrap() {
     try {
-      const version = await getVersion();
-      setAppVersion(`v${version}`);
-
       const notesPayload = await invoke<BootstrapPayload>("bootstrap_app");
       setSettings(notesPayload.settings);
       setVaultPath(notesPayload.vaultPath);
@@ -398,8 +385,7 @@ function App() {
         setSelectedNoteId("");
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setNoteErrorMessage(message);
+      setNoteErrorMessage(errorMessageFrom(error));
     } finally {
       setNotesBooting(false);
     }
@@ -423,8 +409,7 @@ function App() {
       freshNoteIdRef.current = detail.id;
       setAutoFocusTitleNoteId(detail.id);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setNoteErrorMessage(message);
+      setNoteErrorMessage(errorMessageFrom(error));
     }
   }
 
@@ -446,8 +431,7 @@ function App() {
       setFolders(nextFolders);
       await selectFolder(normalizedPath);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setNoteErrorMessage(mapNoteErrorMessage(message));
+      reportNoteError(error);
     }
   }
 
@@ -494,8 +478,7 @@ function App() {
           : current,
       );
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setNoteErrorMessage(mapNoteErrorMessage(message));
+      reportNoteError(error);
     }
   }
 
@@ -511,8 +494,7 @@ function App() {
       persistNotesState({ folderOrder: nextOrder });
       if (isFolderPathWithin(effectiveFolder, path)) await selectFolder("inbox");
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setNoteErrorMessage(mapNoteErrorMessage(message));
+      reportNoteError(error);
     }
   }
 
@@ -567,8 +549,7 @@ function App() {
       );
       setSaveFailed(false);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setNoteErrorMessage(mapNoteErrorMessage(message));
+      reportNoteError(error);
       setSaveFailed(true);
     }
   }
@@ -603,8 +584,7 @@ function App() {
         setSelectedNoteId("");
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setNoteErrorMessage(mapNoteErrorMessage(message));
+      reportNoteError(error);
     }
   }
 
@@ -619,8 +599,7 @@ function App() {
       changeCurrentFolder(topFolder(restored.folderPath));
       await openNote(restored.id);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setNoteErrorMessage(mapNoteErrorMessage(message));
+      reportNoteError(error);
     }
   }
 
@@ -642,8 +621,7 @@ function App() {
         setSelectedNoteId("");
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setNoteErrorMessage(mapNoteErrorMessage(message));
+      reportNoteError(error);
     }
   }
 
@@ -655,8 +633,7 @@ function App() {
         await openNote(restored.id);
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setNoteErrorMessage(mapNoteErrorMessage(message));
+      reportNoteError(error);
     }
   }
 
@@ -673,8 +650,7 @@ function App() {
         }
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setNoteErrorMessage(mapNoteErrorMessage(message));
+      reportNoteError(error);
     }
   }
 
@@ -688,8 +664,67 @@ function App() {
       await refreshWorkspace();
       await openNote(moved.id);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setNoteErrorMessage(mapNoteErrorMessage(message));
+      reportNoteError(error);
+    }
+  }
+
+  async function moveNoteToFolder(noteId: string, folderPath: string) {
+    if (noteId === activeNote?.id) {
+      await moveActiveNote(folderPath);
+      return;
+    }
+    try {
+      const moved = await invoke<NoteDetail>("move_note", { input: { id: noteId, folderPath } });
+      await refreshWorkspace();
+      if (selectedNoteId === moved.id) {
+        await openNote(moved.id);
+      }
+    } catch (error) {
+      reportNoteError(error);
+    }
+  }
+
+  async function trashNoteById(noteId: string) {
+    if (noteId === activeNote?.id) {
+      await trashActiveNote();
+      return;
+    }
+    try {
+      await invoke<NoteSummary[]>("trash_note", { id: noteId });
+      await refreshWorkspace();
+    } catch (error) {
+      reportNoteError(error);
+    }
+  }
+
+  async function refreshNoteById(noteId: string) {
+    try {
+      await refreshWorkspace();
+      await openNote(noteId);
+    } catch (error) {
+      reportNoteError(error);
+    }
+  }
+
+  async function deleteNoteFromList(note: NoteSummary) {
+    if (!note.isTrashed) {
+      await trashNoteById(note.id);
+      return;
+    }
+    try {
+      await invoke<NoteSummary[]>("delete_note", { id: note.id });
+      const workspace = await refreshWorkspace();
+      if (selectedNoteId === note.id) {
+        const next = workspace.notes.find((item) => item.folderPath === "trash") ?? workspace.notes[0];
+        if (next) {
+          await openNote(next.id);
+        } else {
+          setActiveNote(null);
+          setSelectedNoteId("");
+        }
+      }
+    } catch (error) {
+      reportNoteError(error);
     }
   }
 
@@ -708,8 +743,7 @@ function App() {
         setSelectedNoteId("");
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setNoteErrorMessage(mapNoteErrorMessage(message));
+      reportNoteError(error);
     }
   }
 
@@ -722,51 +756,6 @@ function App() {
     const action = settings.closePlayerOnPause ? "close" : "pause";
     window.dispatchEvent(new CustomEvent("player:quick-action", { detail: action }));
     if (action === "close") setPlayerOpen(false);
-  }
-
-  async function handleUpdateAction() {
-    if (updateBusy) return;
-
-    if (availableUpdate) {
-      setUpdateBusy(true);
-      setUpdateStatus(messages.updateInstallingLabel.replace("{version}", `v${availableUpdate.version}`));
-      try {
-        await availableUpdate.downloadAndInstall((event) => {
-          if (event.event === "Started") {
-            setUpdateStatus(messages.updateDownloadingLabel);
-          } else if (event.event === "Progress") {
-            setUpdateStatus(messages.updateDownloadingLabel);
-          } else if (event.event === "Finished") {
-            setUpdateStatus(messages.updateRestartingLabel);
-          }
-        });
-        await relaunch();
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        setUpdateStatus(`${messages.updateFailedLabel}: ${message}`);
-      } finally {
-        setUpdateBusy(false);
-      }
-      return;
-    }
-
-    setUpdateBusy(true);
-    setUpdateStatus(messages.updateCheckingLabel);
-    try {
-      const update = await check();
-      if (update) {
-        setAvailableUpdate(update);
-        setUpdateStatus(messages.updateAvailableLabel.replace("{version}", `v${update.version}`));
-      } else {
-        setAvailableUpdate(null);
-        setUpdateStatus(messages.updateUpToDateLabel);
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setUpdateStatus(`${messages.updateFailedLabel}: ${message}`);
-    } finally {
-      setUpdateBusy(false);
-    }
   }
 
   function updateActiveNote(patch: Partial<Pick<NoteDetail, "title">>) {
@@ -783,6 +772,10 @@ function App() {
 
   useEffect(() => {
     void bootstrap();
+  }, []);
+
+  useEffect(() => {
+    applyAppUiSpec(appUiSpec);
   }, []);
 
   useEffect(() => {
@@ -830,56 +823,11 @@ function App() {
     };
   }, [settingsOpen, settings.showMemoryInTitlebar]);
 
-  useEffect(() => {
-    const theme = appUiSpec.theme;
-    const layout = appUiSpec.layout;
-    const root = document.documentElement;
-    root.style.setProperty("--font-body", theme.bodyFont);
-    root.style.setProperty("--font-display", theme.displayFont);
-    root.style.setProperty("--bg-shell", theme.shellBackground);
-    root.style.setProperty("--bg-panel", theme.panelBackground);
-    root.style.setProperty("--border-panel", theme.panelBorder);
-    root.style.setProperty("--accent-gradient", theme.accentGradient);
-    root.style.setProperty("--accent-soft", theme.accentSoft);
-    root.style.setProperty("--accent-strong", theme.accentStrong);
-    root.style.setProperty("--text-primary", theme.textPrimary);
-    root.style.setProperty("--text-muted", theme.textMuted);
-    root.style.setProperty("--danger-soft", theme.dangerSoft);
-    root.style.setProperty("--danger-text", theme.dangerText);
-    root.style.setProperty("--shadow-panel", theme.shadow);
-    root.style.setProperty("--titlebar-height", layout.titlebarHeight);
-    root.style.setProperty("--rail-width", layout.railWidth);
-    root.style.setProperty("--shell-gap", layout.shellGap);
-    root.style.setProperty("--shell-padding", layout.shellPadding);
-    root.style.setProperty("--panel-radius", layout.panelRadius);
-    root.style.setProperty("--control-radius", layout.controlRadius);
-  }, []);
-
-  useEffect(() => {
-    function handleMouseMove(event: MouseEvent) {
-      if (!isResizingSidebar.current) return;
-      const nextWidth = Math.min(Math.max(event.clientX - FOLDER_RAIL_WIDTH, 170), 400);
-      setSidebarWidth(nextWidth);
-    }
-
-    function handleMouseUp() {
-      isResizingSidebar.current = false;
-      setSidebarResizeActive(false);
-    }
-
-    window.addEventListener("mousemove", handleMouseMove);
-    window.addEventListener("mouseup", handleMouseUp);
-    return () => {
-      window.removeEventListener("mousemove", handleMouseMove);
-      window.removeEventListener("mouseup", handleMouseUp);
-    };
-  }, []);
-
   const notesBodyContent = (
     <div
       className={`module-body notes-module-body workspace-view ${playerOpen || embedded.active ? "is-hidden" : "is-active"}`}
       style={{
-        ["--sidebar-width" as string]: `${sidebarWidth + FOLDER_RAIL_WIDTH}px`,
+        ["--sidebar-width" as string]: `${sidebar.width + FOLDER_RAIL_WIDTH}px`,
         ["--folder-rail-width" as string]: `${FOLDER_RAIL_WIDTH}px`,
       }}
       onKeyDown={handleEditorKeyDown}
@@ -906,80 +854,12 @@ function App() {
           onCreateFolder={(name) => void createFolder(name)}
           onRenameFolder={(fromPath, toPath) => void renameFolder(fromPath, toPath)}
           onDeleteFolder={(path) => void deleteFolder(path)}
-          onMoveNoteToFolder={(noteId, folderPath) =>
-            noteId === activeNote?.id
-              ? void moveActiveNote(folderPath)
-              : void invoke<NoteDetail>("move_note", { input: { id: noteId, folderPath } }).then(
-                  async (moved) => {
-                    await refreshWorkspace();
-                    if (selectedNoteId === moved.id) {
-                      await openNote(moved.id);
-                    }
-                  },
-                  (error) => {
-                    const message = error instanceof Error ? error.message : String(error);
-                    setNoteErrorMessage(mapNoteErrorMessage(message));
-                  },
-                )
-          }
-          onTrashNote={(noteId) =>
-            noteId === activeNote?.id
-              ? void trashActiveNote()
-              : void invoke<NoteSummary[]>("trash_note", { id: noteId }).then(
-                  async () => {
-                    await refreshWorkspace();
-                  },
-                  (error) => {
-                    const message = error instanceof Error ? error.message : String(error);
-                    setNoteErrorMessage(mapNoteErrorMessage(message));
-                  },
-                )
-          }
-          onRefreshNote={(noteId) =>
-            void refreshWorkspace().then(
-              async () => {
-                await openNote(noteId);
-              },
-              (error) => {
-                const message = error instanceof Error ? error.message : String(error);
-                setNoteErrorMessage(mapNoteErrorMessage(message));
-              },
-            )
-          }
+          onMoveNoteToFolder={(noteId, folderPath) => void moveNoteToFolder(noteId, folderPath)}
+          onTrashNote={(noteId) => void trashNoteById(noteId)}
+          onRefreshNote={(noteId) => void refreshNoteById(noteId)}
           onRevealFolder={(folderPath) => void openPath(`${vaultPath}/Notes/${folderPath}`)}
           onRevealNote={(note) => void revealItemInDir(`${vaultPath}/${note.relativePath}`)}
-          onDeleteNote={(note) =>
-            note.isTrashed
-              ? void invoke<NoteSummary[]>("delete_note", { id: note.id }).then(
-                  async () => {
-                    const workspace = await refreshWorkspace();
-                    if (selectedNoteId === note.id) {
-                      const next = workspace.notes.find((item) => item.folderPath === "trash") ?? workspace.notes[0];
-                      if (next) {
-                        await openNote(next.id);
-                      } else {
-                        setActiveNote(null);
-                        setSelectedNoteId("");
-                      }
-                    }
-                  },
-                  (error) => {
-                    const message = error instanceof Error ? error.message : String(error);
-                    setNoteErrorMessage(mapNoteErrorMessage(message));
-                  },
-                )
-              : note.id === activeNote?.id
-                ? void trashActiveNote()
-                : void invoke<NoteSummary[]>("trash_note", { id: note.id }).then(
-                    async () => {
-                      await refreshWorkspace();
-                    },
-                    (error) => {
-                      const message = error instanceof Error ? error.message : String(error);
-                      setNoteErrorMessage(mapNoteErrorMessage(message));
-                    },
-                  )
-          }
+          onDeleteNote={(note) => void deleteNoteFromList(note)}
           onOpenTrash={() => {
             setSettingsSection("trash");
             setSettingsOpen(true);
@@ -989,13 +869,8 @@ function App() {
       </aside>
 
       <div
-        className={`sidebar-resizer ${sidebarResizeActive ? "is-active" : ""}`}
-        onMouseDown={(event) => {
-          if (event.button === 0) {
-            isResizingSidebar.current = true;
-            setSidebarResizeActive(true);
-          }
-        }}
+        className={`sidebar-resizer ${sidebar.active ? "is-active" : ""}`}
+        onMouseDown={sidebar.startResize}
       />
 
       <EditorWorkspace
@@ -1020,7 +895,6 @@ function App() {
         onDeletePermanently={() => void deleteActiveNotePermanently()}
         errorMessage={noteErrorMessage || unreadableNotesNotice}
       />
-
     </div>
   );
 
@@ -1047,10 +921,10 @@ function App() {
           <SettingsPanel
             open={settingsOpen}
             messages={messages}
-            version={appVersion}
-            updateStatus={updateStatus}
-            updateActionLabel={availableUpdate ? messages.updateInstallButton : messages.updateCheckButton}
-            updateActionDisabled={updateBusy}
+            version={updater.version}
+            updateStatus={updater.status}
+            updateActionLabel={updater.actionLabel}
+            updateActionDisabled={updater.busy}
             language={settings.language}
             showNoteTime={settings.showNoteTime}
             showMemoryInTitlebar={settings.showMemoryInTitlebar}
@@ -1075,15 +949,14 @@ function App() {
             onHttpsProxyChange={(httpsProxy) => void updateSettings({ ...settings, httpsProxy })}
             onAllProxyChange={(allProxy) => void updateSettings({ ...settings, allProxy })}
             onNoProxyChange={(noProxy) => void updateSettings({ ...settings, noProxy })}
-            onUpdateAction={() => void handleUpdateAction()}
+            onUpdateAction={() => void updater.runAction()}
             onRestoreTrashNote={restoreTrashedNote}
             onDeleteTrashNote={deleteTrashedNote}
             onViewTrashNote={async (noteId) => {
               try {
                 return await invoke<NoteDetail>("load_note", { id: noteId });
               } catch (error) {
-                const message = error instanceof Error ? error.message : String(error);
-                setNoteErrorMessage(mapNoteErrorMessage(message));
+                reportNoteError(error);
                 return null;
               }
             }}
@@ -1125,38 +998,7 @@ function App() {
           });
         }}
       />
-      {confirmRequest ? (
-        <div
-          className="inline-modal-backdrop app-confirm-backdrop"
-          onClick={() => answerConfirm(false)}
-          onKeyDown={(event) => {
-            if (event.key === "Escape") {
-              event.stopPropagation();
-              answerConfirm(false);
-            }
-          }}
-        >
-          <div className="inline-modal" role="alertdialog" aria-modal="true" onClick={(event) => event.stopPropagation()}>
-            <div className="inline-modal-header">
-              <h3>{confirmRequest.title}</h3>
-            </div>
-            <p className="inline-modal-body">{confirmRequest.body}</p>
-            <div className="inline-modal-actions">
-              <button type="button" className="soft-button" onClick={() => answerConfirm(false)}>
-                {messages.cancelButton}
-              </button>
-              <button
-                type="button"
-                autoFocus
-                className={confirmRequest.danger ? "danger-button" : "primary-button"}
-                onClick={() => answerConfirm(true)}
-              >
-                {messages.confirmButton}
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
+      <ConfirmDialog request={confirmRequest} messages={messages} onAnswer={answerConfirm} />
     </div>
   );
 }

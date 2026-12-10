@@ -68,3 +68,27 @@ export const appUiSpec: AppUiSpec = {
     controlRadius: "9px",
   },
 };
+
+export function applyAppUiSpec(spec: AppUiSpec) {
+  const { theme, layout } = spec;
+  const root = document.documentElement;
+  root.style.setProperty("--font-body", theme.bodyFont);
+  root.style.setProperty("--font-display", theme.displayFont);
+  root.style.setProperty("--bg-shell", theme.shellBackground);
+  root.style.setProperty("--bg-panel", theme.panelBackground);
+  root.style.setProperty("--border-panel", theme.panelBorder);
+  root.style.setProperty("--accent-gradient", theme.accentGradient);
+  root.style.setProperty("--accent-soft", theme.accentSoft);
+  root.style.setProperty("--accent-strong", theme.accentStrong);
+  root.style.setProperty("--text-primary", theme.textPrimary);
+  root.style.setProperty("--text-muted", theme.textMuted);
+  root.style.setProperty("--danger-soft", theme.dangerSoft);
+  root.style.setProperty("--danger-text", theme.dangerText);
+  root.style.setProperty("--shadow-panel", theme.shadow);
+  root.style.setProperty("--titlebar-height", layout.titlebarHeight);
+  root.style.setProperty("--rail-width", layout.railWidth);
+  root.style.setProperty("--shell-gap", layout.shellGap);
+  root.style.setProperty("--shell-padding", layout.shellPadding);
+  root.style.setProperty("--panel-radius", layout.panelRadius);
+  root.style.setProperty("--control-radius", layout.controlRadius);
+}

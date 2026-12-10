@@ -3,25 +3,6 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { LocaleMessages } from "../i18n";
-import { useEmbeddedGuard } from "../useEmbeddedGuard";
-
-/** Focus/visibility refreshes reconcile the whole library with disk; keep them rare. */
-const ASMR_REFRESH_INTERVAL_MS = 60_000;
-import {
-  Check,
-  ChevronLeft,
-  ChevronRight,
-  File,
-  FileAudio2,
-  FileImage,
-  FileText,
-  Folder,
-  FolderOpen,
-  Play,
-  Plus,
-  Search,
-  X,
-} from "lucide-react";
 import type {
   AsmrBootstrapPayload,
   AsmrDictionaries,
@@ -32,74 +13,24 @@ import type {
   AsmrWork,
   PlayerQueueRequest,
 } from "../types";
+import { useEmbeddedGuard } from "../useEmbeddedGuard";
+import { AsmrDetailView } from "./asmr/AsmrDetailView";
+import { AsmrMetadataModal } from "./asmr/AsmrMetadataModal";
+import {
+  type AsmrFilter,
+  type AsmrSection,
+  type FilterEntry,
+  type MetadataDraft,
+  type StructuredMetadataMode,
+  dictionaryKind,
+  fillTemplate,
+  formatBytes,
+  mergeDictionaryValues,
+  workCoverHue,
+} from "./asmr/helpers";
 
-type AsmrSection = "library" | "circles" | "tags" | "voices";
-
-type AsmrFilter = {
-  kind: Exclude<AsmrSection, "library">;
-  value: string;
-};
-
-type FilterEntry = {
-  value: string;
-  count: number;
-};
-
-type MetadataDraft = {
-  title: string;
-  circle: string;
-  tags: string[];
-  voiceActors: string[];
-  note: string;
-};
-
-type MetadataPickerKey = "tags" | "voiceActors";
-type StructuredMetadataMode = "skip" | "create";
-
-type StructuredMetadataInput = {
-  title?: unknown;
-  circle?: unknown;
-  tags?: unknown;
-  voiceActors?: unknown;
-  voice_actors?: unknown;
-  note?: unknown;
-};
-
-function FileIcon({ kind }: { kind: AsmrFileItem["kind"] }) {
-  if (kind === "folder") return <Folder size={26} fill="currentColor" strokeWidth={1.75} />;
-  if (kind === "subtitle") return <FileText size={25} strokeWidth={1.75} />;
-  if (kind === "audio") return <FileAudio2 size={25} strokeWidth={1.75} />;
-  if (kind === "image") return <FileImage size={25} strokeWidth={1.75} />;
-  return <File size={25} strokeWidth={1.75} />;
-}
-
-function fileKindLabel(messages: LocaleMessages, file: AsmrFileItem) {
-  if (file.kind === "folder") return messages.asmrKindFolder;
-  if (file.kind === "audio") return file.subtitlePath ? messages.asmrKindAudioWithSubtitle : messages.asmrKindAudio;
-  if (file.kind === "subtitle") return messages.asmrKindSubtitle;
-  if (file.kind === "image") return messages.asmrKindImage;
-  return messages.asmrKindFile;
-}
-
-function fillTemplate(template: string, values: Record<string, string | number>) {
-  return Object.entries(values).reduce((text, [key, value]) => text.split(`{${key}}`).join(String(value)), template);
-}
-
-function formatBytes(bytes: number) {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
-}
-
-function parentFolderPath(path: string) {
-  const normalized = path.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-  const index = normalized.lastIndexOf("/");
-  return index >= 0 ? normalized.slice(0, index) : "";
-}
-
-function workCoverHue(rjId: string) {
-  return Array.from(rjId).reduce((value, character) => (value * 31 + character.charCodeAt(0)) % 360, 24);
-}
+/** Focus/visibility refreshes reconcile the whole library with disk; keep them rare. */
+const ASMR_REFRESH_INTERVAL_MS = 60_000;
 
 export function AsmrWorkspace({ messages }: { messages: LocaleMessages }) {
   const sectionNames: Record<AsmrSection, string> = {
@@ -115,6 +46,7 @@ export function AsmrWorkspace({ messages }: { messages: LocaleMessages }) {
   };
   const filterLabel = (section: Exclude<AsmrSection, "library">, value: string) =>
     fillTemplate(messages.asmrFilterLabel, { label: sectionNames[section], value });
+
   const [view, setView] = useState<"library" | "detail">("library");
   const [activeSection, setActiveSection] = useState<AsmrSection>("library");
   const [activeFilter, setActiveFilter] = useState<AsmrFilter | null>(null);
@@ -135,11 +67,7 @@ export function AsmrWorkspace({ messages }: { messages: LocaleMessages }) {
   const [busy, setBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
   const [metadataDraft, setMetadataDraft] = useState<MetadataDraft | null>(null);
-  const [activeMetadataPicker, setActiveMetadataPicker] = useState<MetadataPickerKey | null>(null);
-  const [metadataPickerSearch, setMetadataPickerSearch] = useState("");
-  const [structuredMetadataText, setStructuredMetadataText] = useState("");
   const [structuredMetadataMode, setStructuredMetadataMode] = useState<StructuredMetadataMode>("skip");
-  const [structuredMetadataStatus, setStructuredMetadataStatus] = useState("");
   useEmbeddedGuard(busy ? messages.asmrImportGuard : metadataDraft ? messages.asmrMetadataGuard : null);
 
   const selectedWork = works.find((work) => work.rjId === selectedWorkId) ?? works[0] ?? null;
@@ -169,9 +97,7 @@ export function AsmrWorkspace({ messages }: { messages: LocaleMessages }) {
           : dictionaries.voiceActors;
     for (const value of dictionaryValues) {
       const normalized = value.trim();
-      if (normalized) {
-        counts.set(normalized, 0);
-      }
+      if (normalized) counts.set(normalized, 0);
     }
     for (const work of works) {
       const values =
@@ -249,10 +175,7 @@ export function AsmrWorkspace({ messages }: { messages: LocaleMessages }) {
     setErrorMessage("");
     try {
       const payload = await invoke<AsmrFolderPayload>("list_asmr_folder", {
-        input: {
-          rjId: workId,
-          folderPath: nextFolderPath,
-        },
+        input: { rjId: workId, folderPath: nextFolderPath },
       });
       setFolderPath(payload.folderPath);
       setFolderItems(payload.items);
@@ -271,9 +194,7 @@ export function AsmrWorkspace({ messages }: { messages: LocaleMessages }) {
       const selected = await open({ directory: true, multiple: false });
       if (typeof selected !== "string") return;
       const preview = await invoke<AsmrImportPreview>("preview_asmr_import", {
-        input: {
-          sourcePath: selected,
-        },
+        input: { sourcePath: selected },
       });
       const actionLabel = mode === "move" ? messages.asmrMoveImport : messages.asmrCopyImport;
       const moveNotice = mode === "move" ? `\n\n${messages.asmrMoveNotice}` : "";
@@ -317,10 +238,7 @@ export function AsmrWorkspace({ messages }: { messages: LocaleMessages }) {
     setErrorMessage("");
     try {
       const updated = await invoke<AsmrWork>("set_asmr_cover", {
-        input: {
-          rjId: work.rjId,
-          relativePath,
-        },
+        input: { rjId: work.rjId, relativePath },
       });
       setWorks((current) => current.map((item) => (item.rjId === updated.rjId ? updated : item)));
     } catch (error) {
@@ -351,21 +269,9 @@ export function AsmrWorkspace({ messages }: { messages: LocaleMessages }) {
     setPage(1);
   }
 
-  function dictionaryKind(section: Exclude<AsmrSection, "library">) {
-    if (section === "circles") return "circle";
-    if (section === "tags") return "tag";
-    return "voiceActor";
-  }
-
   function applyAsmrPayload(payload: AsmrBootstrapPayload) {
     setWorks(payload.works);
     setDictionaries(payload.dictionaries);
-  }
-
-  function mergeDictionaryValues(currentValues: string[], nextValues: string[]) {
-    return Array.from(
-      new Set([...currentValues, ...nextValues.map((value) => value.trim()).filter(Boolean)]),
-    ).sort((left, right) => left.localeCompare(right));
   }
 
   async function upsertDictionaryValue(section: Exclude<AsmrSection, "library">, oldValue?: string) {
@@ -400,10 +306,7 @@ export function AsmrWorkspace({ messages }: { messages: LocaleMessages }) {
     setErrorMessage("");
     try {
       const payload = await invoke<AsmrBootstrapPayload>("delete_asmr_dictionary", {
-        input: {
-          kind: dictionaryKind(section),
-          value,
-        },
+        input: { kind: dictionaryKind(section), value },
       });
       applyAsmrPayload(payload);
       if (activeFilter?.kind === section && activeFilter.value === value) {
@@ -422,228 +325,6 @@ export function AsmrWorkspace({ messages }: { messages: LocaleMessages }) {
       voiceActors: work.voiceActors,
       note: work.note,
     });
-    setActiveMetadataPicker(null);
-    setMetadataPickerSearch("");
-    setStructuredMetadataText("");
-    setStructuredMetadataStatus("");
-  }
-
-  function addDraftValue(key: MetadataPickerKey, value: string) {
-    setMetadataDraft((current) => {
-      if (!current) return current;
-      const values = current[key];
-      if (values.includes(value)) return current;
-      return {
-        ...current,
-        [key]: [...values, value],
-      };
-    });
-  }
-
-  function removeDraftValue(key: MetadataPickerKey, value: string) {
-    setMetadataDraft((current) => {
-      if (!current) return current;
-      return {
-        ...current,
-        [key]: current[key].filter((item) => item !== value),
-      };
-    });
-  }
-
-  function openMetadataPicker(key: MetadataPickerKey) {
-    setActiveMetadataPicker((current) => (current === key ? null : key));
-    setMetadataPickerSearch("");
-  }
-
-  function renderMetadataValueEditor(
-    label: string,
-    noun: string,
-    key: MetadataPickerKey,
-    selectedValues: string[],
-    dictionaryValues: string[],
-  ) {
-    const query = metadataPickerSearch.trim().toLowerCase();
-    const candidates = dictionaryValues
-      .filter((value) => !selectedValues.includes(value))
-      .filter((value) => !query || value.toLowerCase().includes(query));
-
-    return (
-      <div className="settings-field">
-        <span>{label}</span>
-        <div className="asmr-selected-picker">
-          <div className="asmr-selected-chip-row">
-            {selectedValues.length ? (
-              selectedValues.map((value) => (
-                <button
-                  key={value}
-                  type="button"
-                  className={`asmr-selected-chip ${key === "voiceActors" ? "is-voice" : ""}`}
-                  onClick={() => removeDraftValue(key, value)}
-                  title={messages.asmrRemoveValue.replace("{value}", value)}
-                >
-                  <span>{value}</span>
-                  <X size={14} strokeWidth={1.9} />
-                </button>
-              ))
-            ) : (
-              <span className="asmr-selected-empty">{messages.asmrNoneAdded}</span>
-            )}
-            <button
-              type="button"
-              className="asmr-picker-add-button"
-              onClick={() => openMetadataPicker(key)}
-              aria-label={messages.asmrAddValue.replace("{label}", noun)}
-              title={messages.asmrAddValue.replace("{label}", noun)}
-            >
-              <Plus size={17} strokeWidth={2} />
-            </button>
-          </div>
-
-          {activeMetadataPicker === key ? (
-            <div className="asmr-picker-popover">
-              <label className="asmr-picker-search">
-                <Search size={15} strokeWidth={1.8} />
-                <input
-                  autoFocus
-                  type="search"
-                  placeholder={messages.asmrSearchValue.replace("{label}", noun)}
-                  value={metadataPickerSearch}
-                  onChange={(event) => setMetadataPickerSearch(event.target.value)}
-                />
-              </label>
-              <div className="asmr-picker-option-list">
-                {candidates.length ? (
-                  candidates.map((value) => (
-                    <button
-                      key={value}
-                      type="button"
-                      className="asmr-picker-option"
-                      onClick={() => {
-                        addDraftValue(key, value);
-                        setMetadataPickerSearch("");
-                      }}
-                    >
-                      <Plus size={15} strokeWidth={2} />
-                      <span>{value}</span>
-                    </button>
-                  ))
-                ) : (
-                  <span className="asmr-picker-empty">{messages.asmrNothingToAdd}</span>
-                )}
-              </div>
-            </div>
-          ) : null}
-        </div>
-      </div>
-    );
-  }
-
-  function metadataStringValue(value: unknown) {
-    return typeof value === "string" ? value.trim() : null;
-  }
-
-  function metadataStringList(value: unknown) {
-    if (!Array.isArray(value)) return null;
-    return Array.from(
-      new Set(
-        value
-          .filter((item): item is string => typeof item === "string")
-          .map((item) => item.trim())
-          .filter(Boolean),
-      ),
-    );
-  }
-
-  function applyStructuredMetadata() {
-    if (!metadataDraft) return;
-    setStructuredMetadataStatus("");
-
-    let parsed: StructuredMetadataInput;
-    try {
-      parsed = JSON.parse(structuredMetadataText) as StructuredMetadataInput;
-    } catch (error) {
-      setStructuredMetadataStatus(messages.asmrJsonParseFailed.replace("{error}", error instanceof Error ? error.message : String(error)));
-      return;
-    }
-
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      setStructuredMetadataStatus(messages.asmrJsonNotObject);
-      return;
-    }
-
-    const knownCircles = new Set(dictionaries.circles);
-    const knownTags = new Set(dictionaries.tags);
-    const knownVoiceActors = new Set(dictionaries.voiceActors);
-    const skipped: string[] = [];
-    const created = {
-      circles: [] as string[],
-      tags: [] as string[],
-      voiceActors: [] as string[],
-    };
-
-    const nextDraft: MetadataDraft = { ...metadataDraft };
-    if ("title" in parsed) {
-      const title = metadataStringValue(parsed.title);
-      if (title !== null) nextDraft.title = title;
-    }
-    if ("note" in parsed) {
-      const note = metadataStringValue(parsed.note);
-      if (note !== null) nextDraft.note = note;
-    }
-    if ("circle" in parsed) {
-      const circle = metadataStringValue(parsed.circle);
-      if (circle === "") {
-        nextDraft.circle = "";
-      } else if (circle) {
-        if (knownCircles.has(circle) || structuredMetadataMode === "create") {
-          nextDraft.circle = circle;
-          if (!knownCircles.has(circle)) created.circles.push(circle);
-        } else {
-          skipped.push(filterLabel("circles", circle));
-        }
-      }
-    }
-
-    const tags = metadataStringList(parsed.tags);
-    if (tags) {
-      nextDraft.tags = tags.filter((tag) => {
-        if (knownTags.has(tag)) return true;
-        if (structuredMetadataMode === "create") {
-          created.tags.push(tag);
-          return true;
-        }
-        skipped.push(filterLabel("tags", tag));
-        return false;
-      });
-    }
-
-    const voiceActors = metadataStringList(parsed.voiceActors ?? parsed.voice_actors);
-    if (voiceActors) {
-      nextDraft.voiceActors = voiceActors.filter((voiceActor) => {
-        if (knownVoiceActors.has(voiceActor)) return true;
-        if (structuredMetadataMode === "create") {
-          created.voiceActors.push(voiceActor);
-          return true;
-        }
-        skipped.push(filterLabel("voices", voiceActor));
-        return false;
-      });
-    }
-
-    setMetadataDraft(nextDraft);
-    if (structuredMetadataMode === "create") {
-      setDictionaries((current) => ({
-        circles: mergeDictionaryValues(current.circles, created.circles),
-        tags: mergeDictionaryValues(current.tags, created.tags),
-        voiceActors: mergeDictionaryValues(current.voiceActors, created.voiceActors),
-      }));
-    }
-
-    const createdCount = created.circles.length + created.tags.length + created.voiceActors.length;
-    const parts = [messages.asmrAppliedToForm];
-    if (createdCount) parts.push(messages.asmrCreatedCount.replace("{count}", String(createdCount)));
-    if (skipped.length) parts.push(messages.asmrSkippedCount.replace("{count}", String(skipped.length)));
-    setStructuredMetadataStatus(parts.join(messages.asmrListSeparator) + messages.asmrSentenceEnd);
   }
 
   async function saveMetadata() {
@@ -665,10 +346,6 @@ export function AsmrWorkspace({ messages }: { messages: LocaleMessages }) {
       });
       setWorks((current) => current.map((work) => (work.rjId === updated.rjId ? updated : work)));
       setMetadataDraft(null);
-      setActiveMetadataPicker(null);
-      setMetadataPickerSearch("");
-      setStructuredMetadataText("");
-      setStructuredMetadataStatus("");
       void bootstrapAsmr();
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : String(error));
@@ -841,36 +518,36 @@ export function AsmrWorkspace({ messages }: { messages: LocaleMessages }) {
                   visibleFilterEntries.length ? (
                     <div className="meta-list">
                       {visibleFilterEntries.map((entry) => (
-                      <div
-                        key={entry.value}
-                        className="meta-row"
-                        onClick={() => selectFilter(activeSection as Exclude<AsmrSection, "library">, entry.value)}
-                      >
-                        <span className="meta-name">{entry.value}</span>
-                        <span className="meta-count">{entry.count}</span>
-                        <span className="meta-actions">
-                          <button
-                            type="button"
-                            className="btn ghost"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              void upsertDictionaryValue(activeSection as Exclude<AsmrSection, "library">, entry.value);
-                            }}
-                          >
-                            {messages.asmrRename}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn danger-ghost"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              void deleteDictionaryValue(activeSection as Exclude<AsmrSection, "library">, entry.value);
-                            }}
-                          >
-                            {messages.deleteButton}
-                          </button>
-                        </span>
-                      </div>
+                        <div
+                          key={entry.value}
+                          className="meta-row"
+                          onClick={() => selectFilter(activeSection as Exclude<AsmrSection, "library">, entry.value)}
+                        >
+                          <span className="meta-name">{entry.value}</span>
+                          <span className="meta-count">{entry.count}</span>
+                          <span className="meta-actions">
+                            <button
+                              type="button"
+                              className="btn ghost"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                void upsertDictionaryValue(activeSection as Exclude<AsmrSection, "library">, entry.value);
+                              }}
+                            >
+                              {messages.asmrRename}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn danger-ghost"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                void deleteDictionaryValue(activeSection as Exclude<AsmrSection, "library">, entry.value);
+                              }}
+                            >
+                              {messages.deleteButton}
+                            </button>
+                          </span>
+                        </div>
                       ))}
                     </div>
                   ) : (
@@ -879,30 +556,30 @@ export function AsmrWorkspace({ messages }: { messages: LocaleMessages }) {
                 ) : visibleWorks.length ? (
                   <div className="work-grid">
                     {visibleWorks.map((work) => (
-                    <button
-                      key={work.rjId}
-                      type="button"
-                      className={`work-card ${work.rjId === selectedWorkId ? "selected" : ""}`}
-                      onClick={() => openWork(work.rjId)}
-                    >
-                      <span className="w-cover" style={{ ["--h" as string]: workCoverHue(work.rjId) }}>
-                        {work.coverPath ? <img src={convertFileSrc(work.coverPath)} alt="" /> : null}
-                        <span className="w-rj">{work.rjId}</span>
-                      </span>
-                      <span className="w-info">
-                        <span className="w-title">{work.title || work.rjId}</span>
-                        <span className="w-circle">{work.circle || messages.asmrNoCircle}</span>
-                        <span className="w-loc">
-                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><circle cx="12" cy="12" r="10" /><polyline points="12 6 12 12 16 14" /></svg>
-                          {messages.asmrLocalFiles}
+                      <button
+                        key={work.rjId}
+                        type="button"
+                        className={`work-card ${work.rjId === selectedWorkId ? "selected" : ""}`}
+                        onClick={() => openWork(work.rjId)}
+                      >
+                        <span className="w-cover" style={{ ["--h" as string]: workCoverHue(work.rjId) }}>
+                          {work.coverPath ? <img src={convertFileSrc(work.coverPath)} alt="" /> : null}
+                          <span className="w-rj">{work.rjId}</span>
                         </span>
-                        <span className="w-tags">
-                          {work.tags.slice(0, 4).map((tag) => (
-                            <span key={tag} className="w-tag">{tag}</span>
-                          ))}
+                        <span className="w-info">
+                          <span className="w-title">{work.title || work.rjId}</span>
+                          <span className="w-circle">{work.circle || messages.asmrNoCircle}</span>
+                          <span className="w-loc">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><circle cx="12" cy="12" r="10" /><polyline points="12 6 12 12 16 14" /></svg>
+                            {messages.asmrLocalFiles}
+                          </span>
+                          <span className="w-tags">
+                            {work.tags.slice(0, 4).map((tag) => (
+                              <span key={tag} className="w-tag">{tag}</span>
+                            ))}
+                          </span>
                         </span>
-                      </span>
-                    </button>
+                      </button>
                     ))}
                   </div>
                 ) : (
@@ -923,218 +600,45 @@ export function AsmrWorkspace({ messages }: { messages: LocaleMessages }) {
               </div>
             </section>
           ) : (
-            <section className="asmr-detail-view">
-              <div className="asmr-detail-header">
-                <button type="button" className="soft-button" onClick={() => setView("library")}>
-                  <ChevronLeft size={17} strokeWidth={1.8} />
-                  <span>{messages.asmrBackToLibrary}</span>
-                </button>
-              </div>
-
-              {selectedWork ? (
-                <>
-                  <section className="asmr-work-strip">
-                    <div className="asmr-cover-placeholder">
-                      {selectedWork.coverPath ? <img src={convertFileSrc(selectedWork.coverPath)} alt="" /> : <span>RJ</span>}
-                    </div>
-                    <div className="asmr-work-copy">
-                      <span className="section-label">{selectedWork.rjId}</span>
-                      <h2 title={selectedWork.title || selectedWork.rjId}>{selectedWork.title || selectedWork.rjId}</h2>
-                      <div className="asmr-work-meta">
-                        <span>{selectedWork.circle || messages.asmrNoCircle}</span>
-                        <span>{selectedWork.coverPath ? messages.asmrCoverSet : messages.asmrCoverUnset}</span>
-                      </div>
-                      <div className="asmr-chip-row">
-                        {selectedWork.tags.map((tag) => (
-                          <span key={tag} className="asmr-chip">
-                            {tag}
-                          </span>
-                        ))}
-                        {selectedWork.voiceActors.map((voice) => (
-                          <span key={voice} className="asmr-chip is-voice">
-                            {voice}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                    <div className="asmr-work-actions">
-                      <button type="button" className="soft-button" onClick={() => void openInExplorer(selectedWork.workDir)}>
-                        <FolderOpen size={16} strokeWidth={1.8} />
-                        {messages.asmrOpenInExplorer}
-                      </button>
-                      <button type="button" className="soft-button" onClick={() => startMetadataEdit(selectedWork)}>
-                        {messages.asmrEditInfo}
-                      </button>
-                    </div>
-                  </section>
-
-                  <section className="asmr-file-panel">
-                    <div className="asmr-file-toolbar">
-                      <div className="asmr-breadcrumb">
-                        <button type="button" onClick={() => void loadFolder(selectedWork.rjId, "")}>works</button>
-                        <ChevronRight size={15} />
-                        <span>{selectedWork.rjId}</span>
-                        {folderPath ? (
-                          <>
-                            <ChevronRight size={15} />
-                            <strong title={folderPath}>{folderPath}</strong>
-                          </>
-                        ) : null}
-                      </div>
-                      <div className="asmr-file-toolbar-actions">
-                        {selectedCoverPath ? <span title={selectedCoverPath}>{messages.asmrImageSelected}</span> : <span>{messages.asmrSelectImageFirst}</span>}
-                        <button
-                          type="button"
-                          className="soft-button"
-                          disabled={busy || !selectedCoverPath}
-                          onClick={() => void setCover(selectedWork, selectedCoverPath)}
-                        >
-                          {messages.asmrSetCover}
-                        </button>
-                      </div>
-                    </div>
-
-                    {errorMessage ? <div className="error-banner">{errorMessage}</div> : null}
-
-                    <div className="asmr-file-list">
-                      {folderPath ? (
-                        <button
-                          type="button"
-                          className="asmr-file-row is-folder"
-                          onClick={() => void loadFolder(selectedWork.rjId, parentFolderPath(folderPath))}
-                        >
-                          <span className="asmr-file-icon">
-                            <Folder size={26} fill="currentColor" strokeWidth={1.75} />
-                          </span>
-                          <span className="asmr-file-copy">
-                            <strong>..</strong>
-                            <small>{messages.asmrParentFolder}</small>
-                          </span>
-                        </button>
-                      ) : null}
-
-                      {folderItems.map((file) => (
-                        <button
-                          key={file.relativePath}
-                          type="button"
-                          className={`asmr-file-row is-${file.kind} ${selectedCoverPath === file.relativePath ? "is-selected" : ""}`}
-                          onClick={() => {
-                            if (file.kind === "folder") {
-                              void loadFolder(selectedWork.rjId, file.relativePath);
-                            } else if (file.kind === "audio") {
-                              void playItem(file);
-                            } else if (file.kind === "image") {
-                              setSelectedCoverPath(file.relativePath);
-                            }
-                          }}
-                        >
-                          <span className="asmr-file-icon">
-                            <FileIcon kind={file.kind} />
-                          </span>
-                          <span className="asmr-file-copy">
-                            <strong title={file.name}>{file.name}</strong>
-                            <small>{fileKindLabel(messages, file)}</small>
-                          </span>
-                          {file.kind === "audio" ? <Play size={18} strokeWidth={1.85} /> : null}
-                          {file.kind === "image" && selectedCoverPath === file.relativePath ? <Check size={18} strokeWidth={2} /> : null}
-                        </button>
-                      ))}
-                    </div>
-                  </section>
-                </>
-              ) : null}
-            </section>
+            <AsmrDetailView
+              messages={messages}
+              work={selectedWork}
+              folderPath={folderPath}
+              folderItems={folderItems}
+              selectedCoverPath={selectedCoverPath}
+              busy={busy}
+              errorMessage={errorMessage}
+              onBack={() => setView("library")}
+              onOpenExplorer={(path) => void openInExplorer(path)}
+              onEditMetadata={startMetadataEdit}
+              onLoadFolder={(rjId, path) => void loadFolder(rjId, path)}
+              onSelectCoverPath={setSelectedCoverPath}
+              onSetCover={(work, path) => void setCover(work, path)}
+              onPlayItem={(file) => void playItem(file)}
+            />
           )}
         </div>
 
         {metadataDraft && selectedWork ? (
-          <div className="inline-modal-backdrop">
-            <section className="asmr-metadata-modal">
-              <div className="inline-modal-header">
-                <h3>{messages.asmrEditWorkTitle}</h3>
-              </div>
-              <label className="settings-field">
-                <span>{messages.asmrFieldTitle}</span>
-                <input
-                  type="text"
-                  value={metadataDraft.title}
-                  onChange={(event) => setMetadataDraft((current) => current && { ...current, title: event.target.value })}
-                />
-              </label>
-              <label className="settings-field">
-                <span>{messages.asmrFieldCircle}</span>
-                <select
-                  value={metadataDraft.circle}
-                  onChange={(event) => setMetadataDraft((current) => current && { ...current, circle: event.target.value })}
-                >
-                  <option value="">{messages.asmrUnspecified}</option>
-                  {dictionaries.circles.map((circle) => (
-                    <option key={circle} value={circle}>
-                      {circle}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              {renderMetadataValueEditor(messages.asmrSectionTags, messages.asmrTagNoun, "tags", metadataDraft.tags, dictionaries.tags)}
-              {renderMetadataValueEditor(messages.asmrSectionVoices, messages.asmrVoiceNoun, "voiceActors", metadataDraft.voiceActors, dictionaries.voiceActors)}
-              <label className="settings-field">
-                <span>{messages.asmrFieldNote}</span>
-                <textarea
-                  value={metadataDraft.note}
-                  onChange={(event) => setMetadataDraft((current) => current && { ...current, note: event.target.value })}
-                />
-              </label>
-              <section className="asmr-structured-import">
-                <div className="asmr-structured-import-header">
-                  <span>Structured metadata import</span>
-                  <label>
-                    <select
-                      value={structuredMetadataMode}
-                      onChange={(event) => setStructuredMetadataMode(event.target.value as StructuredMetadataMode)}
-                    >
-                      <option value="skip">{messages.asmrMissingSkip}</option>
-                      <option value="create">{messages.asmrMissingCreate}</option>
-                    </select>
-                  </label>
-                </div>
-                <textarea
-                  value={structuredMetadataText}
-                  onChange={(event) => {
-                    setStructuredMetadataText(event.target.value);
-                    setStructuredMetadataStatus("");
-                  }}
-                  placeholder={messages.asmrJsonPlaceholder}
-                  spellCheck={false}
-                />
-                <div className="asmr-structured-import-footer">
-                  <button type="button" className="soft-button" onClick={applyStructuredMetadata}>
-                    {messages.asmrApplyToForm}
-                  </button>
-                  {structuredMetadataStatus ? <span>{structuredMetadataStatus}</span> : null}
-                </div>
-              </section>
-              <div className="inline-modal-actions">
-                <button
-                  type="button"
-                  className="soft-button"
-                  onClick={() => {
-                    setMetadataDraft(null);
-                    setActiveMetadataPicker(null);
-                    setMetadataPickerSearch("");
-                    setStructuredMetadataText("");
-                    setStructuredMetadataStatus("");
-                  }}
-                >
-                  {messages.cancelButton}
-                </button>
-                <button type="button" className="soft-button" onClick={() => void saveMetadata()}>
-                  {messages.saveButton}
-                </button>
-              </div>
-            </section>
-          </div>
+          <AsmrMetadataModal
+            messages={messages}
+            draft={metadataDraft}
+            dictionaries={dictionaries}
+            structuredMode={structuredMetadataMode}
+            onStructuredModeChange={setStructuredMetadataMode}
+            onDraftChange={setMetadataDraft}
+            onMergeDictionaries={(created) =>
+              setDictionaries((current) => ({
+                circles: mergeDictionaryValues(current.circles, created.circles),
+                tags: mergeDictionaryValues(current.tags, created.tags),
+                voiceActors: mergeDictionaryValues(current.voiceActors, created.voiceActors),
+              }))
+            }
+            formatFilterLabel={filterLabel}
+            onCancel={() => setMetadataDraft(null)}
+            onSave={() => void saveMetadata()}
+          />
         ) : null}
-
       </main>
     </div>
   );

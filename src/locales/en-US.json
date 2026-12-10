@@ -190,6 +190,8 @@
   "galleryImported": "Imported {count} images",
   "gallerySkipped": ", skipped {count}",
   "galleryTitle": "Gallery",
+  "galleryAllFolder": "All",
+  "galleryFolderEmpty": "No images in this folder yet",
   "galleryOpenFolder": "Open gallery folder",
   "galleryImportFolder": "Import folder",
   "galleryImportImages": "Import images",

@@ -190,6 +190,8 @@
   "galleryImported": "已导入 {count} 张图片",
   "gallerySkipped": "，跳过 {count} 项",
   "galleryTitle": "图库",
+  "galleryAllFolder": "全部",
+  "galleryFolderEmpty": "当前文件夹中还没有图片",
   "galleryOpenFolder": "打开图库目录",
   "galleryImportFolder": "导入文件夹",
   "galleryImportImages": "导入图片",

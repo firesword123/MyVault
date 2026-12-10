@@ -45,7 +45,7 @@ export function noteRichText(note: { blocks: Array<{ type: string; html?: string
 
 /** Plain text of editor HTML, with block boundaries kept as line breaks. */
 export function plainTextFromHtml(content: string) {
-  const marked = content.replace(/<(br|\/p|\/div|\/li|\/h[1-6]|\/blockquote|\/pre)\b[^>]*>/gi, "$&\n");
+  const marked = content.replace(/<(br|hr|\/p|\/div|\/li|\/h[1-6]|\/blockquote|\/pre|\/tr|\/td|\/th)\b[^>]*>/gi, "$&\n");
   return new DOMParser().parseFromString(marked, "text/html").body.textContent ?? "";
 }
 
@@ -65,4 +65,8 @@ export function formatFileSize(size: number) {
   }
 
   return `${value >= 10 || unitIndex === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[unitIndex]}`;
+}
+
+export function errorMessageFrom(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
 }

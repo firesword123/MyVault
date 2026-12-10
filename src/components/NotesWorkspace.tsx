@@ -1,63 +1,28 @@
 import {
-  type ClipboardEvent,
-  type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   useEffect,
   useRef,
   useState,
 } from "react";
-import { openUrl } from "@tauri-apps/plugin-opener";
-import {
-  Check,
-  Copy,
-  Folder,
-  FolderOpen,
-  FolderPlus,
-  PenLine,
-  Pencil,
-  Search,
-  Trash2,
-} from "lucide-react";
-import type { NoteDetail, NoteSummary } from "../types";
+import { FolderOpen, FolderPlus, PenLine, Pencil, Search, Trash2 } from "lucide-react";
 import type { LocaleMessages } from "../i18n";
-import { formatRelativeTimestamp, formatTimestamp, noteRichText } from "../utils";
+import type { NoteSummary } from "../types";
+import { formatTimestamp } from "../utils";
+import {
+  folderDisplayName,
+  folderTileLabel,
+  INBOX_FOLDER,
+  moveFolder,
+  orderFolders,
+  topFolder,
+  TRASH_FOLDER,
+} from "./notes/noteFolders";
+
+export { EditorWorkspace } from "./notes/EditorWorkspace";
+export { folderDisplayName, INBOX_FOLDER, orderFolders, topFolder, TRASH_FOLDER };
 
 export type SaveState = "saved" | "unsaved" | "saving" | "failed";
-
-export const TRASH_FOLDER = "trash";
-export const INBOX_FOLDER = "inbox";
-
-/** Folders are one level deep; notes in legacy nested directories belong to their top folder. */
-export function topFolder(folderPath: string) {
-  return folderPath.split("/")[0] || INBOX_FOLDER;
-}
-
-/**
- * Folders keep the order the user dragged them into. Folders missing from the
- * saved order (new or created outside MyVault) follow the ordered ones.
- */
-export function orderFolders(folders: string[], order: string[]) {
-  const rank = new Map(order.map((key, index) => [key, index]));
-  return folders
-    .filter((key) => key !== TRASH_FOLDER && key !== "drafts" && !key.includes("/"))
-    .sort((left, right) => {
-      const leftRank = rank.get(left) ?? Number.POSITIVE_INFINITY;
-      const rightRank = rank.get(right) ?? Number.POSITIVE_INFINITY;
-      if (leftRank !== rightRank) return leftRank - rightRank;
-      if (left === INBOX_FOLDER) return -1;
-      if (right === INBOX_FOLDER) return 1;
-      return left.localeCompare(right);
-    });
-}
-
-function moveFolder(folders: string[], draggedKey: string, targetKey: string, position: "before" | "after") {
-  const next = folders.filter((key) => key !== draggedKey);
-  const targetIndex = next.indexOf(targetKey);
-  if (targetIndex === -1) return folders;
-  next.splice(position === "before" ? targetIndex : targetIndex + 1, 0, draggedKey);
-  return next;
-}
 
 type NotesListPanelProps = {
   messages: LocaleMessages;
@@ -101,191 +66,6 @@ function positionContextMenu(clientX: number, clientY: number, menuWidth: number
     x: Math.min(clientX, window.innerWidth - menuWidth - padding),
     y: Math.min(clientY, window.innerHeight - menuHeight - padding),
   };
-}
-
-function escapeHtml(content: string) {
-  return content
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function isSafeUrl(value: string) {
-  const normalized = value.trim().toLowerCase();
-  return (
-    normalized.startsWith("http://") ||
-    normalized.startsWith("https://") ||
-    normalized.startsWith("mailto:") ||
-    normalized.startsWith("tel:") ||
-    normalized.startsWith("#") ||
-    normalized.startsWith("/")
-  );
-}
-
-function sanitizeStyleAttribute(value: string) {
-  const allowedProperties = new Set([
-    "font-weight",
-    "font-style",
-    "text-decoration",
-  ]);
-
-  return value
-    .split(";")
-    .map((declaration) => declaration.trim())
-    .filter(Boolean)
-    .map((declaration) => {
-      const [property, ...rest] = declaration.split(":");
-      if (!property || !rest.length) return null;
-      const normalizedProperty = property.trim().toLowerCase();
-      const normalizedValue = rest.join(":").trim();
-      const lowerValue = normalizedValue.toLowerCase();
-      if (!allowedProperties.has(normalizedProperty)) return null;
-      if (
-        !normalizedValue ||
-        lowerValue.includes("url(") ||
-        lowerValue.includes("expression(") ||
-        lowerValue.includes("@import")
-      ) {
-        return null;
-      }
-      return `${normalizedProperty}: ${normalizedValue}`;
-    })
-    .filter((declaration): declaration is string => Boolean(declaration))
-    .join("; ");
-}
-
-function sanitizeEditorHtml(content: string) {
-  const template = document.createElement("template");
-  template.innerHTML = content;
-
-  const allowedTags = new Set([
-    "A",
-    "B",
-    "BLOCKQUOTE",
-    "BR",
-    "CODE",
-    "DIV",
-    "EM",
-    "H1",
-    "H2",
-    "H3",
-    "H4",
-    "H5",
-    "H6",
-    "I",
-    "LI",
-    "OL",
-    "P",
-    "PRE",
-    "S",
-    "SPAN",
-    "STRONG",
-    "U",
-    "UL",
-  ]);
-  const dropWithContents = new Set(["IFRAME", "META", "OBJECT", "SCRIPT", "STYLE"]);
-
-  function sanitizeNode(node: Node) {
-    if (node.nodeType !== Node.ELEMENT_NODE) {
-      return;
-    }
-
-    const element = node as HTMLElement;
-    const tagName = element.tagName;
-
-    if (dropWithContents.has(tagName)) {
-      element.remove();
-      return;
-    }
-
-    if (!allowedTags.has(tagName)) {
-      const fragment = document.createDocumentFragment();
-      while (element.firstChild) {
-        fragment.appendChild(element.firstChild);
-      }
-      element.replaceWith(fragment);
-      Array.from(fragment.childNodes).forEach(sanitizeNode);
-      return;
-    }
-
-    for (const attribute of Array.from(element.attributes)) {
-      const name = attribute.name.toLowerCase();
-      const value = attribute.value;
-      if (name.startsWith("on")) {
-        element.removeAttribute(attribute.name);
-        continue;
-      }
-      if (name === "style") {
-        const sanitizedStyle = sanitizeStyleAttribute(value);
-        if (sanitizedStyle) {
-          element.setAttribute("style", sanitizedStyle);
-        } else {
-          element.removeAttribute("style");
-        }
-        continue;
-      }
-      if (tagName === "A" && name === "href") {
-        if (!isSafeUrl(value)) {
-          element.removeAttribute("href");
-        }
-        continue;
-      }
-      if (!["href", "rel", "target"].includes(name)) {
-        element.removeAttribute(attribute.name);
-      }
-    }
-
-    if (tagName === "A") {
-      element.setAttribute("rel", "noopener noreferrer");
-      const href = element.getAttribute("href");
-      if (href && /^https?:/i.test(href)) {
-        element.setAttribute("target", "_blank");
-      } else {
-        element.removeAttribute("target");
-      }
-    }
-
-    Array.from(element.childNodes).forEach(sanitizeNode);
-  }
-
-  Array.from(template.content.childNodes).forEach(sanitizeNode);
-  return template.innerHTML;
-}
-
-function toEditorHtml(content: string) {
-  if (!content.trim()) return "";
-  if (/<[a-z][\s\S]*>/i.test(content)) return sanitizeEditorHtml(content);
-
-  return escapeHtml(content)
-    .split(/\n{2,}/)
-    .map((block: string) => `<p>${block.replace(/\n/g, "<br>")}</p>`)
-    .join("");
-}
-
-export function folderDisplayName(messages: LocaleMessages, folderPath: string) {
-  if (folderPath === INBOX_FOLDER) return messages.inboxLabel;
-  if (folderPath === TRASH_FOLDER) return messages.trashLabel;
-  if (folderPath === "drafts") return messages.draftsLabel;
-  return folderPath;
-}
-
-const CJK_PATTERN = /[⺀-鿿가-힯豈-﫿]/;
-
-/**
- * Tile text: CJK names show up to four characters (four as a 2x2 block);
- * Latin names show in full, shrinking and wrapping to at most two lines.
- */
-function folderTileLabel(name: string): { lines: string[]; size: "lg" | "md" | "sm" } {
-  const trimmed = name.trim() || "?";
-  if (CJK_PATTERN.test(Array.from(trimmed)[0])) {
-    const chars = Array.from(trimmed.replace(/\s+/g, "")).slice(0, 4);
-    if (chars.length === 4) return { lines: [chars.slice(0, 2).join(""), chars.slice(2).join("")], size: "md" };
-    return { lines: [chars.join("")], size: chars.length <= 2 ? "lg" : "md" };
-  }
-  const length = trimmed.length;
-  return { lines: [trimmed], size: length <= 3 ? "lg" : length <= 6 ? "md" : "sm" };
 }
 
 export function NotesListPanel({
@@ -362,6 +142,7 @@ export function NotesListPanel({
   const folderContextMenuRef = useRef<HTMLDivElement | null>(null);
   const noteContextMenuRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+
   useEffect(() => {
     function handlePointerDown(event: MouseEvent) {
       const target = event.target as Node;
@@ -624,7 +405,7 @@ export function NotesListPanel({
         onPointerDown={(event) => {
           if (event.button !== 0) return;
           folderPointerRef.current = {
-            key: key,
+            key,
             pointerId: event.pointerId,
             startY: event.clientY,
             started: false,
@@ -797,7 +578,6 @@ export function NotesListPanel({
             </p>
           ) : null}
         </div>
-
       </div>
 
       {dragGhost ? (
@@ -939,309 +719,5 @@ export function NotesListPanel({
         </div>
       ) : null}
     </div>
-  );
-}
-
-type EditorWorkspaceProps = {
-  messages: LocaleMessages;
-  language: string;
-  activeNote: NoteDetail | null;
-  autoFocusTitleNoteId: string;
-  onTitleChange: (value: string) => void;
-  onContentChange: (value: string) => void;
-  onRestore: () => void;
-  onDeletePermanently: () => void;
-  errorMessage?: string;
-};
-
-export function EditorWorkspace({
-  messages,
-  language,
-  activeNote,
-  autoFocusTitleNoteId,
-  onTitleChange,
-  onContentChange,
-  onRestore,
-  onDeletePermanently,
-  errorMessage,
-}: EditorWorkspaceProps) {
-  const editorRef = useRef<HTMLDivElement | null>(null);
-  const titleInputRef = useRef<HTMLInputElement | null>(null);
-  const editorNoteIdRef = useRef<string | undefined>(undefined);
-  const editorContentRef = useRef("");
-  const isComposingRef = useRef(false);
-  const selectionRangeRef = useRef<Range | null>(null);
-  const copyResetTimerRef = useRef<number | null>(null);
-  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
-  const [wordCount, setWordCount] = useState(0);
-  const activeContent = noteRichText(activeNote);
-
-  useEffect(() => {
-    const noteChanged = editorNoteIdRef.current !== activeNote?.id;
-    if (!noteChanged && (isComposingRef.current || editorContentRef.current === activeContent)) {
-      return;
-    }
-    if (noteChanged) {
-      selectionRangeRef.current = null;
-      isComposingRef.current = false;
-    }
-    editorNoteIdRef.current = activeNote?.id;
-    editorContentRef.current = activeContent;
-    const nextContent = toEditorHtml(activeContent);
-    if (editorRef.current && editorRef.current.innerHTML !== nextContent) {
-      editorRef.current.innerHTML = nextContent;
-    }
-    setWordCount((editorRef.current?.innerText ?? "").replace(/\s/g, "").length);
-  }, [activeNote?.id, activeContent]);
-
-  useEffect(() => {
-    // Enter starts a new <p>, matching the HTML the notes are stored in.
-    document.execCommand("defaultParagraphSeparator", false, "p");
-  }, []);
-
-  useEffect(() => {
-    if (!activeNote || activeNote.id !== autoFocusTitleNoteId) return;
-    titleInputRef.current?.focus();
-    titleInputRef.current?.select();
-  }, [activeNote?.id, autoFocusTitleNoteId]);
-
-  useEffect(() => {
-    setCopyState("idle");
-    return () => {
-      if (copyResetTimerRef.current !== null) {
-        window.clearTimeout(copyResetTimerRef.current);
-        copyResetTimerRef.current = null;
-      }
-    };
-  }, [activeNote?.id]);
-
-  function emitEditorContent() {
-    const editor = editorRef.current;
-    if (!editor || isComposingRef.current) return;
-    setWordCount(editor.innerText.replace(/\s/g, "").length);
-    const content = editor.innerHTML;
-    // Local edits already live in the DOM. Their state echo must not replace
-    // text nodes, which would reset the selection and interrupt the IME.
-    if (editorContentRef.current === content) return;
-    editorContentRef.current = content;
-    onContentChange(content);
-  }
-
-  function editorSelectionRange() {
-    const editor = editorRef.current;
-    const selection = window.getSelection();
-    if (!editor || !selection || selection.rangeCount === 0) return null;
-    const range = selection.getRangeAt(0);
-    return editor.contains(range.commonAncestorContainer) ? range : null;
-  }
-
-  function rememberSelection() {
-    selectionRangeRef.current = editorSelectionRange()?.cloneRange() ?? null;
-  }
-
-  function restoreEditorRange() {
-    const range = editorSelectionRange() ?? selectionRangeRef.current;
-    const editor = editorRef.current;
-    if (!range || !editor || !editor.contains(range.commonAncestorContainer)) return null;
-    const selection = window.getSelection();
-    selection?.removeAllRanges();
-    selection?.addRange(range);
-    return range;
-  }
-
-  function handleEditorInput(event: FormEvent<HTMLDivElement>) {
-    if (isComposingRef.current || (event.nativeEvent as InputEvent).isComposing) return;
-    rememberSelection();
-    emitEditorContent();
-  }
-
-  // execCommand keeps paste and bold on the browser undo stack (Ctrl+Z).
-  function handleEditorPaste(event: ClipboardEvent<HTMLDivElement>) {
-    event.preventDefault();
-    const text = event.clipboardData.getData("text/plain").replace(/\r\n?/g, "\n");
-    if (!text) return;
-    const url = text.trim();
-    if (/^https?:\/\/\S+$/i.test(url)) {
-      const safe = escapeHtml(url);
-      document.execCommand("insertHTML", false, `<a href="${safe}">${safe}</a>`);
-    } else {
-      document.execCommand("insertText", false, text);
-    }
-  }
-
-  function applyBold() {
-    if (!restoreEditorRange()) return;
-    document.execCommand("bold");
-    rememberSelection();
-  }
-
-  // Links: Ctrl/Cmd+click opens them; a read-only (trashed) note opens on click.
-  function handleEditorClick(event: ReactMouseEvent<HTMLDivElement>) {
-    const link = (event.target as HTMLElement).closest("a");
-    if (!link) return;
-    event.preventDefault();
-    const href = link.getAttribute("href") ?? "";
-    if (!/^https?:\/\//i.test(href)) return;
-    if (event.ctrlKey || event.metaKey || activeNote?.isTrashed) void openUrl(href);
-  }
-
-  function showCopyState(state: "copied" | "failed") {
-    setCopyState(state);
-    if (copyResetTimerRef.current !== null) {
-      window.clearTimeout(copyResetTimerRef.current);
-    }
-    copyResetTimerRef.current = window.setTimeout(() => {
-      setCopyState("idle");
-      copyResetTimerRef.current = null;
-    }, 1600);
-  }
-
-  async function copyAllContent() {
-    const editor = editorRef.current;
-    if (!editor) return;
-    const plainText = editor.innerText;
-    const richText = editor.innerHTML;
-
-    try {
-      if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
-        await navigator.clipboard.write([
-          new ClipboardItem({
-            "text/plain": new Blob([plainText], { type: "text/plain" }),
-            "text/html": new Blob([richText], { type: "text/html" }),
-          }),
-        ]);
-      } else if (!navigator.clipboard?.writeText) {
-        throw new Error("clipboard is unavailable");
-      } else {
-        await navigator.clipboard.writeText(plainText);
-      }
-      showCopyState("copied");
-    } catch {
-      try {
-        if (!navigator.clipboard?.writeText) {
-          throw new Error("clipboard is unavailable");
-        }
-        await navigator.clipboard.writeText(plainText);
-        showCopyState("copied");
-      } catch {
-        showCopyState("failed");
-      }
-    }
-  }
-
-  const folderLabel = activeNote ? folderDisplayName(messages, topFolder(activeNote.folderPath)) : "";
-
-  return (
-    <section className="editor-shell">
-      {errorMessage ? <div className="error-banner">{errorMessage}</div> : null}
-
-      {activeNote ? (
-        <>
-          <div className="editor-scroll">
-            <div className="editor-panel">
-              <input
-                ref={titleInputRef}
-                className="title-input"
-                value={activeNote.title}
-                disabled={activeNote.isTrashed}
-                onChange={(event) => onTitleChange(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
-                  event.preventDefault();
-                  editorRef.current?.focus();
-                }}
-                placeholder={messages.titlePlaceholder}
-              />
-
-              <div className="editor-meta">
-                <span className="editor-meta-chip">
-                  <Folder size={13} strokeWidth={1.8} />
-                  {folderLabel}
-                </span>
-                <span>{messages.wordCountLabel.replace("{count}", String(wordCount))}</span>
-                <span>
-                  {messages.updatedRelativeLabel.replace(
-                    "{time}",
-                    formatRelativeTimestamp(activeNote.updatedAt, language),
-                  )}
-                </span>
-              </div>
-
-              <div
-                ref={editorRef}
-                className={`note-editor ${activeNote.isTrashed ? "is-readonly" : ""}`}
-                contentEditable={!activeNote.isTrashed}
-                suppressContentEditableWarning
-                data-placeholder={messages.editorPlaceholder}
-                onInput={handleEditorInput}
-                onCompositionStart={() => {
-                  isComposingRef.current = true;
-                }}
-                onCompositionEnd={() => {
-                  isComposingRef.current = false;
-                  rememberSelection();
-                  emitEditorContent();
-                }}
-                onPaste={handleEditorPaste}
-                onClick={handleEditorClick}
-                onSelect={rememberSelection}
-              />
-            </div>
-          </div>
-
-          <div className="editor-bottom-bar">
-            <div className="editor-format-actions">
-              <button
-                type="button"
-                className="soft-button"
-                disabled={activeNote.isTrashed}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={applyBold}
-                aria-label={messages.boldButton}
-                title={`${messages.boldButton} (Ctrl B)`}
-              >
-                <span className="bold-glyph">B</span>
-              </button>
-
-              <span className="toolbar-divider" aria-hidden="true" />
-
-              <button
-                type="button"
-                className="soft-button"
-                onClick={() => void copyAllContent()}
-                aria-label={messages.copyContentButton}
-                title={messages.copyContentButton}
-              >
-                {copyState === "copied" ? <Check size={16} strokeWidth={2} /> : <Copy size={16} strokeWidth={1.9} />}
-                <span>
-                  {copyState === "copied"
-                    ? messages.contentCopiedLabel
-                    : copyState === "failed"
-                      ? messages.copyFailedLabel
-                      : messages.copyContentButton}
-                </span>
-              </button>
-
-            </div>
-
-            {activeNote.isTrashed ? (
-              <div className="editor-file-actions">
-                <button type="button" className="soft-button" onClick={onRestore}>
-                  {messages.restoreButton}
-                </button>
-                <button type="button" className="danger-button" onClick={onDeletePermanently}>
-                  {messages.deletePermanentlyButton}
-                </button>
-              </div>
-            ) : null}
-          </div>
-        </>
-      ) : (
-        <div className="empty-editor">
-          <h3>{messages.emptyEditorTitle}</h3>
-          <p>{messages.emptyEditorBody}</p>
-        </div>
-      )}
-    </section>
   );
 }
